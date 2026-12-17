@@ -1,0 +1,112 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pteval"
+dynamic = ["version"]
+description = "A PyTorch model evaluation toolkit for parameters, FLOPs, MACs, storage size, GPU memory, inference latency, and throughput benchmarking."
+readme = { file = "README.md", content-type = "text/markdown" }
+license = { file = "LICENSE" }
+requires-python = ">=3.8"
+authors = [
+    { name = "Mahdi Amjadi Kolour", email = "Mahdi.Amjadi.k@gmail.com" },
+]
+maintainers = [
+    { name = "Mahdi Amjadi Kolour", email = "Mahdi.Amjadi.k@gmail.com" },
+]
+keywords = [
+    "pytorch",
+    "deep-learning",
+    "benchmarking",
+    "model-evaluation",
+    "flops",
+    "macs",
+    "inference-time",
+    "latency",
+    "throughput",
+    "gpu-memory",
+    "amp",
+    "transformers",
+    "huggingface",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    "torch>=1.6.0",
+]
+
+[project.optional-dependencies]
+flops = ["calflops"]
+macs = ["thop"]
+all = ["calflops", "thop"]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov",
+    "ruff",
+    "build",
+    "twine",
+]
+docs = [
+    "sphinx>=5.0,<9",
+    "sphinx-rtd-theme>=1.0,<4",
+    "sphinx-copybutton>=0.5,<1",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "pteval._version.__version__" }
+[project.urls]
+Homepage = "https://github.com/Enigma320/pteval"
+Repository = "https://github.com/Enigma320/pteval"
+Issues = "https://github.com/Enigma320/pteval/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.package-data]
+pteval = ["py.typed"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["pteval*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra -v"
+
+[tool.coverage.run]
+source = ["pteval"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+
+[tool.ruff]
+target-version = "py38"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/pteval/__init__.py" = ["F401"]
+"src/pteval/tools/__init__.py" = ["F401"]

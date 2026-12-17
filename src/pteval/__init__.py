@@ -1,0 +1,29 @@
+r"""Torch Model Evaluator
+
+This package contains practical benchmarks to more fairly compare different PyTorch-based neural networks model(s).
+This package contains two main sections including `evaluate_models` and `Tools`.
+In the evaluate_models section, general comparisons are made simply.
+In the "Tools" section, the various metrics as functions are conveniently available individually.
+"""
+from __future__ import annotations
+
+from . import tools
+from ._version import __version__
+from .integrated_evaluation import evaluate_models
+from .tools import (
+    ExecutionTimer,
+    devices,
+    get_count_par,
+    get_count_par_details,
+    get_flops,
+    get_gpu_mem_usage,
+    get_inference_time,
+    get_macs,
+    get_size,
+    get_throughput,
+    metrics,
+    model_wrapper,
+    tools_cfg,
+)
+
+__all__ = ["tools", "evaluate_models", "__version__", *tools.__all__]

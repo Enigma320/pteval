@@ -1,0 +1,7 @@
+torch>=1.6.0
+
+# Optional: FLOPs and MACs
+# calflops
+
+# Optional: MACs only
+# thop
