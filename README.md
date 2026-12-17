@@ -3,7 +3,7 @@
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![PyTorch 1.6+](https://img.shields.io/badge/PyTorch-1.6%2B-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Devices](https://img.shields.io/badge/devices-CPU%20%7C%20CUDA%20%7C%20MPS%20%7C%20XPU-6f42c1.svg)](#devices)
-[![Documentation](https://img.shields.io/badge/docs-latest-blue.svg)](https://pteval.readthedocs.io/)
+[![Documentation](https://readthedocs.org/projects/pteval/badge/?version=latest)](https://pteval.readthedocs.io/en/latest/?badge=latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/Enigma320/pteval/blob/main/LICENSE)
 [![Downloads](https://img.shields.io/pypi/dm/pteval.svg)](https://pypi.org/project/pteval/)
 [![GitHub stars](https://img.shields.io/github/stars/Enigma320/pteval.svg?logo=github)](https://github.com/Enigma320/pteval/stargazers)
@@ -33,9 +33,19 @@
 
 ## Install
 
+Install from PyPI:
+
 ```bash
 pip install pteval
 ```
+
+Install a specific version:
+
+```bash
+pip install pteval==1.0.3
+```
+
+PyPI page: https://pypi.org/project/pteval/
 
 Optional libraries:
 
