@@ -215,7 +215,7 @@ def test_get_flops_end_failure_after_success_warns_and_keeps_value(fake_calflops
     assert fake_calflops.instances[0].events == ["start", "end"]
 
 
-def test_get_macs_end_failure_after_success_is_reported_as_error(fake_calflops):
+def test_get_macs_end_failure_after_success_warns_and_keeps_value(fake_calflops):
     fake_calflops.end_error = RuntimeError("end failed")
     model = RecordingModel().train()
     x = torch.randn(2, 4)
@@ -226,7 +226,7 @@ def test_get_macs_end_failure_after_success_is_reported_as_error(fake_calflops):
         with pytest.warns(RuntimeWarning, match="Cannot estimate MACs"):
             result = tools.get_macs(model, x, fancy_print=False)
 
-    assert result == {"model_1": "ERROR"}
+    assert result == {"model_1": 500}
     assert model.training is True
     assert fake_calflops.instances[0].events == ["start", "end"]
 
@@ -344,6 +344,18 @@ def test_get_size_batchnorm_buffers_and_dtype_sizes():
         tools.get_size(model, fancy_print=False, include_buffers=False)["model_1"]
         == 16
     )
+
+
+def test_get_size_uses_pteval_size_bytes_override():
+    model = nn.Linear(4, 2)
+    model._pteval_size_bytes = 12345
+    assert tools.get_size(model, fancy_print=False)["model_1"] == 12345
+    assert (
+        tools.get_size(model, fancy_print=False, include_buffers=False)["model_1"]
+        == 12345
+    )
+    model._pteval_size_bytes = 0
+    assert tools.get_size(model, fancy_print=False)["model_1"] == 0
 
 
 def test_lazy_linear_is_skipped_before_init_and_counted_after_forward():

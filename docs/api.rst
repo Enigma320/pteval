@@ -37,6 +37,27 @@ Timing and throughput
    :members:
    :show-inheritance:
 
+Statistical comparison
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: pteval.tools.statistics
+   :members:
+   :show-inheritance:
+
+Batch scaling
+~~~~~~~~~~~~~
+
+.. automodule:: pteval.tools.scaling
+   :members:
+   :show-inheritance:
+
+Runtime comparison
+~~~~~~~~~~~~~~~~~~
+
+.. automodule:: pteval.tools.runtimes
+   :members:
+   :show-inheritance:
+
 Configuration
 ~~~~~~~~~~~~~
 

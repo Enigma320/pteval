@@ -110,17 +110,3 @@ def get_error_types_of_models(models: Dict[str, nn.Module], inputs: Dict[str, An
             r.update({model_name: err})
 
     return [k for k, v in r.items() if v==type_of_err]
-
-# def classify_pt_error(err:str)->str:
-
-#     """ This function helps to classify pytorch errors"""
-#     keyword = "ERROR"
-#     if err.find("out of memory") > -1:
-#         keyword =  "OutOfMem"
-#     elif err.find("expected input") > -1:
-#         keyword =  "BadInput"
-#     elif err.find("weight type") > -1:
-#         keyword =  "NotSameDev"
-#     #elif err.find("unhashable type") > -1: # for transformers
-#     #    keyword = "unhashable"
-#     return keyword

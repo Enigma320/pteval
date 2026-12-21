@@ -303,7 +303,7 @@ def test_forward_errors_preserves_model_training_mode():
 def test_remove_outliers_with_nan_and_inf_values():
     assert remove_outliers([1.0, float("nan"), 2.0]) == [1.0, 2.0]
     assert remove_outliers([1.0, float("inf"), 2.0, float("-inf")]) == [1.0, 2.0]
-    assert remove_outliers([1.0, 2.0, 3.0, 100.0], threshold=1.5) == [1.0, 2.0, 3.0]
+    assert remove_outliers([1.0, 2.0, 3.0, 100.0], threshold=1.4) == [1.0, 2.0, 3.0]
     assert remove_outliers([]) == []
     assert remove_outliers([1.0, 1.0, 1.0]) == [1.0, 1.0, 1.0]
 

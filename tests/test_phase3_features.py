@@ -134,8 +134,11 @@ def test_get_inference_time_include_percentiles():
         skip_first=1, skip_last=1, include_percentiles=True,
     )
     stats = out["model_1"]
-    assert set(stats) == {"mean", "std", "p50", "p95", "p99"}
+    assert set(stats) == {
+        "mean", "std", "ci95_low", "ci95_high", "p50", "p95", "p99"
+    }
     assert stats["p50"] <= stats["p95"] <= stats["p99"]
+    assert stats["ci95_low"] <= stats["mean"] <= stats["ci95_high"]
 
 
 def test_benchmark_function_reports_percentiles():
@@ -237,8 +240,11 @@ def test_evaluate_models_export_headers_with_units(tmp_path):
         export_path=str(out_file),
     )
     assert list(out.keys()) == ["size", "inf_cpu"]
-    header = out_file.read_text(encoding="utf-8").splitlines()[0].split(",")
-    assert header == ["Model", "Size(B)", header[2]]
+    import csv
+
+    with out_file.open(encoding="utf-8", newline="") as handle:
+        header = next(csv.reader(handle))
+    assert header == ["Model", "Size(B, IEC)", header[2]]
     assert header[2].startswith("inf_cpu(")
 
     json_text = export_table(
@@ -691,6 +697,77 @@ def test_execution_timer_timed_decorator_and_no_grad():
         lambda: torch.is_grad_enabled(), no_grad=True, print_result=False
     )
     assert result is False
+
+
+def test_get_byte_unit_iec_prefixes(tmp_path):
+    from pteval.utils import get_byte_unit
+
+    assert get_byte_unit([]) == (1, "")
+    assert get_byte_unit([0, -1, "bad"]) == (1, "")
+    assert get_byte_unit([512]) == (1, "")
+    assert get_byte_unit([1024]) == (1024, "Ki")
+    assert get_byte_unit([1024 ** 2]) == (1024 ** 2, "Mi")
+    assert get_byte_unit([1024 ** 3]) == (1024 ** 3, "Gi")
+    assert get_byte_unit([1024 ** 4]) == (1024 ** 4, "Ti")
+
+
+def test_evaluate_models_iec_units_and_include_buffers_forwarding(tmp_path):
+    class SizedModel(nn.Module):
+        _pteval_size_bytes = 1024 ** 2
+
+        def forward(self, x):
+            return x
+
+    sized = SizedModel()
+    x = torch.randn(1, 4)
+    out_file = tmp_path / "iec.csv"
+    out = evaluate_models(
+        sized,
+        inputs=x,
+        metrics=["size"],
+        devices="cpu",
+        export_format="csv",
+        export_path=str(out_file),
+        fancy_print=False,
+    )
+    assert out["size"]["model_1"] == pytest.approx(1.0)
+    import csv
+
+    with out_file.open(encoding="utf-8", newline="") as handle:
+        header = next(csv.reader(handle))
+    assert header == ["Model", "Size(MiB, IEC)"]
+
+    raw_size = evaluate_models(
+        sized,
+        inputs=x,
+        metrics=["size"],
+        devices="cpu",
+        return_raw=True,
+        fancy_print=False,
+    )
+    assert raw_size["size"]["model_1"] == 1024 ** 2
+
+    batch_norm = nn.BatchNorm2d(4)
+    inp = torch.randn(1, 4, 2, 2)
+    with_buffers = evaluate_models(
+        batch_norm,
+        inputs=inp,
+        metrics=["size"],
+        devices="cpu",
+        return_raw=True,
+        fancy_print=False,
+    )
+    without_buffers = evaluate_models(
+        batch_norm,
+        inputs=inp,
+        metrics=["size"],
+        devices="cpu",
+        include_buffers=False,
+        return_raw=True,
+        fancy_print=False,
+    )
+    assert with_buffers["size"]["model_1"] == 72
+    assert without_buffers["size"]["model_1"] == 32
 
 
 def test_get_size_include_buffers():

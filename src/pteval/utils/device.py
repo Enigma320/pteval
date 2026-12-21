@@ -1,14 +1,175 @@
 from __future__ import annotations
 
+import os
+import platform
 from collections.abc import Mapping
 from contextlib import nullcontext
 from importlib.util import find_spec
-from typing import Any, Callable, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import torch
 import torch.nn as nn
 
+from .._version import __version__
 from .formatting import cprint
+
+
+def _optional_tf32(backend: Any) -> Optional[bool]:
+    value = getattr(backend, "allow_tf32", None)
+    return None if value is None else bool(value)
+
+
+def get_environment_info(
+    device: Optional[Union[str, torch.device]] = None,
+    use_amp: bool = False,
+    amp_dtype: Optional[torch.dtype] = None,
+    frequency: Optional[int] = None,
+    skip_first: Optional[int] = None,
+    skip_last: Optional[int] = None,
+) -> Dict[str, Any]:
+    r"""Capture software, hardware, and timing settings for reproducibility.
+
+    The returned dictionary is JSON serializable and includes the pteval,
+    Python, and PyTorch versions, the OS string, CPU model and count, thread
+    count, CUDA and cuDNN versions, the GPU device name, TF32, FP16
+    reduced-precision, and cuDNN flags, optional ONNX Runtime version and
+    providers, AMP settings, and warmup and run counts. Use it in papers and
+    benchmark logs.
+    :func:`evaluate_models` embeds this block in JSON exports and, on request,
+    in LaTeX comments.
+
+    Args:
+        device (Union[str, torch.device], optional): Device used for the
+            measurement, for example ``'cuda:0'`` or ``'cpu'``. When it is a
+            CUDA device, ``gpu_name`` reports that GPU. Defaults to ``None``.
+        use_amp (bool, optional): Whether mixed precision was used. Defaults
+            to ``False``.
+        amp_dtype (torch.dtype, optional): Autocast dtype. If ``None`` and
+            ``use_amp=True``, reports ``bfloat16`` for CPU and ``float16``
+            for other devices. Defaults to ``None``.
+        frequency (int, optional): Total timed runs per model. Defaults to
+            ``None``.
+        skip_first (int, optional): Warmup runs skipped at the start.
+            Defaults to ``None``.
+        skip_last (int, optional): Cooldown runs skipped at the end.
+            Defaults to ``None``.
+
+    Returns:
+        Dict[str, Any]: Environment metadata. Keys include ``pteval_version``,
+        ``python_version``, ``os``, ``torch_version``, ``cuda_version``,
+        ``cudnn_version``, ``cuda_available``, ``cuda_device_count``,
+        ``gpu_name``, ``cpu_model``, ``cpu_count``, ``torch_num_threads``,
+        ``tf32_matmul``, ``tf32_cudnn``,
+        ``allow_fp16_reduced_precision_reduction``, ``cudnn_benchmark``,
+        ``cudnn_deterministic``, ``onnxruntime_version``,
+        ``onnxruntime_providers``, ``device``, ``amp_enabled``, ``amp_dtype``,
+        ``timed_runs``, ``skip_first_runs``, and ``skip_last_runs``. Missing
+        values are ``None``.
+
+    Example:
+        >>> info = get_environment_info(device="cpu", use_amp=False, frequency=25)
+        >>> info["python_version"]
+        '3.8.6'
+        >>> "torch_version" in info
+        True
+    """
+    torch_version = getattr(torch, "__version__", None)
+    cuda_version = getattr(getattr(torch, "version", None), "cuda", None)
+
+    cudnn_version = None
+    cudnn_available = getattr(torch.backends.cudnn, "is_available", None)
+    try:
+        if callable(cudnn_available) and cudnn_available():
+            cudnn_version = torch.backends.cudnn.version()
+    except Exception:
+        cudnn_version = None
+
+    cuda_available = bool(torch.cuda.is_available())
+    cuda_device_count = torch.cuda.device_count() if cuda_available else 0
+
+    device_str = str(device).lower() if device is not None else None
+    gpu_name = None
+    if cuda_available and cuda_device_count > 0:
+        try:
+            if device_str is not None and device_str.startswith("cuda"):
+                parsed = torch.device(device_str)
+                gpu_index = parsed.index if parsed.index is not None else 0
+            else:
+                gpu_index = 0
+            if 0 <= gpu_index < cuda_device_count:
+                gpu_name = torch.cuda.get_device_name(gpu_index)
+        except Exception:
+            gpu_name = None
+
+    tf32_matmul = None
+    allow_fp16_reduced_precision_reduction = None
+    try:
+        tf32_matmul = _optional_tf32(torch.backends.cuda.matmul)
+    except Exception:
+        tf32_matmul = None
+    try:
+        fp16_flag = getattr(
+            torch.backends.cuda.matmul,
+            "allow_fp16_reduced_precision_reduction",
+            None,
+        )
+        allow_fp16_reduced_precision_reduction = (
+            None if fp16_flag is None else bool(fp16_flag)
+        )
+    except Exception:
+        allow_fp16_reduced_precision_reduction = None
+
+    onnxruntime_version = None
+    onnxruntime_providers = None
+    if find_spec("onnxruntime") is not None:
+        try:
+            import onnxruntime as ort
+
+            onnxruntime_version = getattr(ort, "__version__", None)
+            onnxruntime_providers = list(ort.get_available_providers())
+        except Exception:
+            onnxruntime_version = None
+            onnxruntime_providers = None
+
+    amp_dtype_name = None
+    if use_amp:
+        if amp_dtype is not None:
+            resolved_dtype = amp_dtype
+        elif device_str is not None and device_str.startswith("cpu"):
+            resolved_dtype = torch.bfloat16
+        else:
+            resolved_dtype = torch.float16
+        amp_dtype_name = str(resolved_dtype).replace("torch.", "")
+
+    return {
+        "pteval_version": __version__,
+        "python_version": platform.python_version(),
+        "os": platform.platform(),
+        "torch_version": torch_version,
+        "cuda_version": cuda_version,
+        "cudnn_version": cudnn_version,
+        "cuda_available": cuda_available,
+        "cuda_device_count": cuda_device_count,
+        "gpu_name": gpu_name,
+        "cpu_model": platform.processor() or None,
+        "cpu_count": os.cpu_count(),
+        "torch_num_threads": torch.get_num_threads(),
+        "tf32_matmul": tf32_matmul,
+        "tf32_cudnn": _optional_tf32(torch.backends.cudnn),
+        "allow_fp16_reduced_precision_reduction": (
+            allow_fp16_reduced_precision_reduction
+        ),
+        "onnxruntime_version": onnxruntime_version,
+        "onnxruntime_providers": onnxruntime_providers,
+        "cudnn_benchmark": bool(getattr(torch.backends.cudnn, "benchmark", False)),
+        "cudnn_deterministic": bool(getattr(torch.backends.cudnn, "deterministic", False)),
+        "device": device_str,
+        "amp_enabled": bool(use_amp),
+        "amp_dtype": amp_dtype_name,
+        "timed_runs": frequency,
+        "skip_first_runs": skip_first,
+        "skip_last_runs": skip_last,
+    }
 
 
 def thop_exist():
@@ -22,14 +183,6 @@ def calflops_exist():
 def mps_available() -> bool:
     """Return True if Apple Silicon MPS backend is available."""
     return hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
-
-# def is_oom_error(exc: BaseException) -> bool:
-#     """Return True if *exc* represents an accelerator out-of-memory error (PyTorch >= 1.6)."""
-#     oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
-#     if oom_cls is not None and isinstance(exc, oom_cls):
-#         return True
-#     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
-
 
 def require_cuda(context: Optional[str] = None) -> None:
     """Raise ``RuntimeError`` if CUDA is not available.
@@ -115,10 +268,13 @@ def get_available_metrics(verbose: bool = False) -> List[str]:
     elif thop_exist():
         all_metrics.append('macs')
     elif verbose:
-        cprint.info("If you want to estimate MACs or FLOPs too, You should install the required libraries. For PyTorch \
-                    versions higher than 2.0.0, we recommend installing the calflops library, which provides estimation of \
-                    both MACs and FLOPs metrics, Otherwise, you can use thop library for estimate MACs only. \
-                    If neither of these metrics is important to you, feel free to ignore this message :) ")
+        cprint.info(
+            "If you want to estimate MACs or FLOPs too, You should install the required libraries. "
+            "For PyTorch versions higher than 2.0.0, we recommend installing the calflops library, "
+            "which provides estimation of both MACs and FLOPs metrics, Otherwise, you can use thop "
+            "library for estimate MACs only. If neither of these metrics is important to you, "
+            "feel free to ignore this message :) "
+        )
 
     all_metrics.append('size')
     return all_metrics
@@ -276,11 +432,6 @@ class metrics(metaclass=_MetricsMeta):
     ``devices`` selects another device.
     """
 
-    '''
-    @property
-    def num_par():
-        return "num_par"
-    '''
     num_par = "num_par"
     inf_cpu = "inf_cpu"
     inf_gpu = "inf_gpu"
@@ -358,8 +509,6 @@ class pthelper:
     * :attr:`devices`: helps to select devices for evaluation more easily
 
     * :attr:`metrics`: helps to select metrics for evaluation more easily
-
-    * :attr:`unpack_modes`: specifies whether to use ** before the input at forward step
 
     NOTE:
 

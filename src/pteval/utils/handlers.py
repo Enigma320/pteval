@@ -456,17 +456,3 @@ def metrics_handler(input_metrics, input_devices: Optional[List[str]] = None) ->
         )
 
     return {i: None for i in out_metrics}
-
-
-# def generate_input(input_shape, model_is_transformer=False, tensor_dtype = torch.float32):
-#     if not model_is_transformer:
-#         return torch.randn(input_shape, dtype= tensor_dtype)
-#     else:
-#         pass
-
-
-# class special_input:
-#     input_shape: Tuple[int] = None #input_shape=(batch_size, ch, h, w) or (batch_size, max_seq_length) in transformers
-#     transformer_tokenizer: Callable = None
-#     input = None
-#     disable = False

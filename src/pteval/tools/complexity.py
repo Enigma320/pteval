@@ -90,10 +90,6 @@ def get_count_par(models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module
     See Also:
         :func:`get_flops`, :func:`get_macs`, :func:`get_size`
     """
-    # Your code here
-    #if kwargs['handle_args'] if 'handle_args' in kwargs.keys() else True: models = model_handler(models)
-    #if kwargs.get('handle_args', True):
-
     if kwargs['handle_args']:
         models = model_handler(models)
 
@@ -106,14 +102,6 @@ def get_count_par(models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module
             if not _is_uninitialized(p) and (p.requires_grad or not trainable_only)
         )
 
-    '''
-    if tools_cfg.auto_unit:
-        #_mean_vals = [item[0] for item in out.values()]
-        div, symbol = get_numerical_unit(out.values(), True)
-        out = adjust_dict_vals(out, div, tools_cfg.precision)
-        symbol= '(' + symbol + ')' if div != 1 else ""
-    if fancy_print: fancy_printer(out, title=f"num params {symbol}")
-    '''
     if fancy_print:
         fancy_printer(out, title="num params")
 
@@ -199,7 +187,10 @@ def get_size(models :Union [Dict[str, nn.Module], List[nn.Module], nn.Module], f
         **kwargs (Any): Extra options filled by ``@auto_update_defaults``.
 
     Returns:
-        Dict[str, int]: Model name to size in bytes.
+        Dict[str, int]: Model name to size in bytes (raw byte counts). Display
+        helpers such as :func:`pteval.evaluate_models` scale bytes with IEC
+        binary units (powers of 1024: KiB, MiB, GiB, TiB). If a model defines
+        ``_pteval_size_bytes``, that integer byte value is reported instead.
 
     Raises:
         TypeError: If ``models`` has an unsupported type.
@@ -215,6 +206,10 @@ def get_size(models :Union [Dict[str, nn.Module], List[nn.Module], nn.Module], f
         models = model_handler(models)
     out = {}
     for id, model in models.items():
+        override_size = getattr(model, "_pteval_size_bytes", None)
+        if override_size is not None:
+            out[id] = int(override_size)
+            continue
         param_size = 0
         for param in model.parameters():
             if _is_uninitialized(param):
@@ -226,7 +221,6 @@ def get_size(models :Union [Dict[str, nn.Module], List[nn.Module], nn.Module], f
                 if _is_uninitialized(buffer):
                     continue
                 buffer_size += buffer.nelement() * buffer.element_size()
-        #size_all_mb = (param_size + buffer_size) 1024**2
         out[id] = (param_size + buffer_size)
 
     if fancy_print:
@@ -276,7 +270,9 @@ def get_macs(
     Returns:
         Dict[str, Union[int, str]]: Mapping from model names to their total MACs count.
         If profiling fails for an individual model, a ``RuntimeWarning`` is issued and
-        its value is set to ``"ERROR"``.
+        its value is set to ``"ERROR"``. If only the ``calflops`` cleanup fails after
+        a successful measurement, the measured value is kept and a
+        ``RuntimeWarning`` is issued. This matches :func:`get_flops`.
 
     Raises:
         ImportError: If neither ``calflops`` nor ``thop`` is installed.
@@ -317,13 +313,14 @@ def get_macs(
     if use_calflops:
         CalFlopsPipline = _load_calflops_pipeline()
 
-        def _estimate_macs(model: nn.Module, inp: Any) -> int:
+        def _estimate_macs(model: nn.Module, inp: Any, model_id: str) -> int:
             prev_training = model.training
             model_dev = get_model_device(model)
             inp_dev = None
             cfp = None
             started = False
             succeeded = False
+            result = 0
             try:
                 inp_dev = push_to_device(inp, model_dev) if model_dev is not None else inp
                 model.eval()
@@ -336,7 +333,6 @@ def get_macs(
                     _ = model(inp_dev)
                 result = int(cfp.get_total_macs(as_string=False))
                 succeeded = True
-                return result
             finally:
                 end_error = None
                 if cfp is not None:
@@ -348,11 +344,16 @@ def get_macs(
                 inp_dev = None
                 cfp = None
                 if end_error is not None and started and succeeded:
-                    raise end_error
+                    warnings.warn(
+                        f"Cannot estimate MACs for model '{model_id}': {end_error}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+            return result
     else:
         from thop import profile
 
-        def _estimate_macs(model: nn.Module, inp: Any) -> int:
+        def _estimate_macs(model: nn.Module, inp: Any, model_id: str) -> int:
             prev_training = model.training
             model_dev = get_model_device(model)
             inp_dev = push_to_device(inp, model_dev) if model_dev is not None else inp
@@ -379,7 +380,7 @@ def get_macs(
     for model_id, model in models.items():
         macs: Union[int, str] = "ERROR"
         try:
-            macs = _estimate_macs(model, inputs[model_id])
+            macs = _estimate_macs(model, inputs[model_id], model_id)
         except Exception as e:
             warnings.warn(
                 f"Cannot estimate MACs for model '{model_id}': {e}",
@@ -431,7 +432,9 @@ def get_flops(
     Returns:
         Dict[str, Union[int, str]]: Mapping from model names to their total FLOPs count.
         If profiling fails for an individual model, a ``RuntimeWarning`` is issued and
-        its value is set to ``"ERROR"``.
+        its value is set to ``"ERROR"``. If only the ``calflops`` cleanup fails after
+        a successful measurement, the measured value is kept and a
+        ``RuntimeWarning`` is issued. This matches :func:`get_macs`.
 
     Raises:
         ImportError: If ``calflops`` is not installed.

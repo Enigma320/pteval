@@ -54,7 +54,8 @@ dependencies = [
 [project.optional-dependencies]
 flops = ["calflops"]
 macs = ["thop"]
-all = ["calflops", "thop"]
+runtimes = ["onnx", "onnxruntime"]
+all = ["calflops", "thop", "onnx", "onnxruntime"]
 dev = [
     "pytest>=7.0",
     "pytest-cov",
@@ -68,12 +69,13 @@ docs = [
     "sphinx-copybutton>=0.5,<1",
 ]
 
-[tool.setuptools.dynamic]
-version = { attr = "pteval._version.__version__" }
 [project.urls]
 Homepage = "https://github.com/Enigma320/pteval"
 Repository = "https://github.com/Enigma320/pteval"
 Issues = "https://github.com/Enigma320/pteval/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "pteval._version.__version__" }
 
 [tool.setuptools]
 package-dir = { "" = "src" }

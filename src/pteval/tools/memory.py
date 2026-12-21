@@ -27,6 +27,7 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
                       peak: bool = False,
                       use_amp: bool = False,
                       amp_dtype: Optional[torch.dtype] = None,
+                      reserved: bool = False,
                       **kwargs) -> Dict[str, Union[int, str]]:
 
     r"""Measure GPU memory usage during inference in bytes.
@@ -49,21 +50,31 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
             ``torch.autocast``. Defaults to ``False``.
         amp_dtype (Optional[torch.dtype]): Autocast dtype. If ``None``, uses
             ``torch.float16`` on CUDA. Defaults to ``None``.
+        reserved (bool, optional): If ``True``, measure allocator reserved
+            memory (``torch.cuda.memory_reserved``, or
+            ``torch.cuda.max_memory_reserved`` with ``peak=True``) instead of
+            active memory held by tensors. Defaults to ``False``.
         **kwargs (Any): Extra options filled by ``@auto_update_defaults``.
 
     Returns:
-        Dict[str, Union[int, str]]: Model name to GPU memory usage in bytes, or
-        an error tag such as ``"OutOfMem"`` when OOM handling is enabled.
+        Dict[str, Union[int, str]]: Model name to GPU memory usage in raw
+        bytes, or an error tag such as ``"OutOfMem"`` when OOM handling is
+        enabled. Display helpers such as :func:`pteval.evaluate_models` scale
+        bytes with IEC binary units (powers of 1024: KiB, MiB, GiB, TiB).
 
     Raises:
         RuntimeError: If CUDA is not available or autocast is not supported.
-        ValueError: If ``device`` is not a CUDA device or ``amp_dtype`` is invalid.
+        ValueError: If ``device`` is not a CUDA device, if ``amp_dtype`` is
+            invalid, or if a model is spread across multiple devices.
 
     Note:
         By default, usage is the model memory plus one input forward pass. If
         ``inputs`` is ``None``, the forward pass is skipped. Inputs already on
         the target CUDA device before the call are included in
-        ``pre_allocated`` and excluded from the returned delta.
+        ``pre_allocated`` and excluded from the returned delta. Only
+        single-device models are supported. Sharded models, for example
+        Hugging Face ``device_map="auto"`` models with parameters on more than
+        one device, raise ``ValueError``.
 
     Examples:
         >>> get_gpu_mem_usage(nn.Linear(5, 20), fancy_print=False)
@@ -108,6 +119,20 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
     elif kwargs["handle_args"]:
         inputs = input_handler(models, inputs, kwargs["auto_unpacking"])
 
+    for model_id, model in models.items():
+        model_devices = {
+            t.device
+            for t in list(model.parameters()) + list(model.buffers())
+            if t.device.type != "cpu"
+        }
+        if len(model_devices) > 1:
+            dev_list = ", ".join(sorted(str(d) for d in model_devices))
+            raise ValueError(
+                f"Model '{model_id}' spans multiple devices ({dev_list}). "
+                "get_gpu_mem_usage supports only single-device models. "
+                "Move the model to one device before measuring."
+            )
+
     out: Dict[str, Union[int, str]] = {}
     for id, model in models.items():
         prev_training = model.training
@@ -119,7 +144,11 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
         with cuda_ctx:
             torch.cuda.synchronize(cuda_device_idx)
             torch.cuda.empty_cache()
-            pre_allocated = torch.cuda.memory_allocated(cuda_device_idx)
+            pre_allocated = (
+                torch.cuda.memory_reserved(cuda_device_idx)
+                if reserved
+                else torch.cuda.memory_allocated(cuda_device_idx)
+            )
 
             if peak:
                 torch.cuda.reset_peak_memory_stats(cuda_device_idx)
@@ -132,9 +161,17 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
                         output = model(inp_dev)
                 torch.cuda.synchronize(cuda_device_idx)
                 if peak:
-                    post_allocated = torch.cuda.max_memory_allocated(cuda_device_idx)
+                    post_allocated = (
+                        torch.cuda.max_memory_reserved(cuda_device_idx)
+                        if reserved
+                        else torch.cuda.max_memory_allocated(cuda_device_idx)
+                    )
                 else:
-                    post_allocated = torch.cuda.memory_allocated(cuda_device_idx)
+                    post_allocated = (
+                        torch.cuda.memory_reserved(cuda_device_idx)
+                        if reserved
+                        else torch.cuda.memory_allocated(cuda_device_idx)
+                    )
                 out[id] = max(0, post_allocated - pre_allocated)
             except RuntimeError as e:
                 err_type = classify_pt_error(e)

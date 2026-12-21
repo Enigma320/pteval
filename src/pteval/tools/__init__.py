@@ -16,7 +16,16 @@ from .complexity import (
     get_size,
 )
 from .config import auto_update_defaults, tools_cfg
+from .environment import get_environment_info
 from .memory import get_gpu_mem_usage
+from .runtimes import (
+    ONNXRuntimeWrapper,
+    build_runtime_variants,
+    compare_runtimes,
+    get_output_drift,
+)
+from .scaling import get_max_batch_size, sweep_batch_sizes
+from .statistics import compare_models
 from .timing import ExecutionTimer, get_inference_time, get_throughput
 
 __all__ = [
@@ -28,6 +37,14 @@ __all__ = [
     "get_gpu_mem_usage",
     "get_inference_time",
     "get_throughput",
+    "get_environment_info",
+    "compare_models",
+    "get_max_batch_size",
+    "sweep_batch_sizes",
+    "ONNXRuntimeWrapper",
+    "build_runtime_variants",
+    "compare_runtimes",
+    "get_output_drift",
     "metrics",
     "devices",
     "tools_cfg",

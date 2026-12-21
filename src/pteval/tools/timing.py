@@ -16,6 +16,7 @@ from ..utils import (
     fancy_printer,
     get_model_device,
     input_handler,
+    mean_confidence_interval,
     model_handler,
     mps_available,
     push_to_device,
@@ -37,6 +38,14 @@ def _percentile(sorted_values: List[float], percentile: float) -> float:
     high = min(low + 1, len(sorted_values) - 1)
     weight = rank - low
     return sorted_values[low] + (sorted_values[high] - sorted_values[low]) * weight
+
+
+def _mean_std(values: List[float]) -> Tuple[float, float]:
+    """Return the mean and sample standard deviation of a non-empty list."""
+    mean = sum(values) / len(values)
+    n = len(values)
+    var = sum((x - mean) ** 2 for x in values) / (n - 1) if n > 1 else 0.0
+    return mean, var ** 0.5
 
 
 def _infer_batch_size(inputs: Any) -> Optional[int]:
@@ -63,13 +72,17 @@ def get_inference_time(models :Union [Dict[str, nn.Module], List[nn.Module], nn.
                        frequency:int=25, skip_first:int=3, skip_last:int=2, precision:int = tools_cfg.precision,
                        z_scores_t: float = 2.5, return_raw_nums:bool =False,
                        use_amp: bool = False, amp_dtype: Optional[torch.dtype] = None,
-                       include_percentiles: bool = False, **kwargs) -> Union[Dict[str, Tuple[float, float]], Dict[str, List[float]], Dict[str, Dict[str, float]]]:
+                       include_percentiles: bool = False, offload_per_iter: Optional[bool] = None,
+                       **kwargs) -> Union[Dict[str, Tuple[float, float]], Dict[str, List[float]], Dict[str, Dict[str, float]]]:
 
     r"""Measure inference latency in milliseconds for one or more models.
 
     Each model runs ``frequency`` times. The first ``skip_first`` and last
-    ``skip_last`` runs are dropped, then outliers are removed by z-score. The
-    original model training mode and device are restored before return.
+    ``skip_last`` runs are dropped. Mean and standard deviation use the
+    z-score filtered samples and the sample standard deviation (``n - 1``).
+    Percentiles are computed on all post-warmup samples before outlier
+    filtering, so tail latencies are not removed. The original model training
+    mode and device are restored before return.
 
     Args:
         models (Union[Dict[str, nn.Module], List[nn.Module], nn.Module]):
@@ -90,8 +103,9 @@ def get_inference_time(models :Union [Dict[str, nn.Module], List[nn.Module], nn.
             Defaults to ``2``.
         precision (int, optional): Decimal places for printed float values.
             Defaults to ``tools_cfg.precision``.
-        z_scores_t (float, optional): Z-score threshold for outlier removal.
-            Must be ``>= 0``. Defaults to ``2.5``.
+        z_scores_t (float, optional): Z-score threshold for outlier removal
+            before mean and standard deviation. Must be ``>= 0``. Percentiles
+            are not filtered. Defaults to ``2.5``.
         return_raw_nums (bool, optional): If ``True``, return raw per-run times
             in milliseconds as a list. Defaults to ``False``.
         use_amp (bool, optional): If ``True``, run forward passes inside
@@ -100,8 +114,19 @@ def get_inference_time(models :Union [Dict[str, nn.Module], List[nn.Module], nn.
             ``torch.float16`` on CUDA/MPS/XPU and ``torch.bfloat16`` on CPU.
             Defaults to ``None``.
         include_percentiles (bool, optional): If ``True``, each model maps to a
-            dict with ``mean``, ``std``, ``p50``, ``p95``, and ``p99`` values in
-            milliseconds. Defaults to ``False``.
+            dict with ``mean``, ``std``, ``ci95_low``, ``ci95_high``, ``p50``,
+            ``p95``, and ``p99`` values in milliseconds. Percentiles use all
+            post-warmup samples before outlier filtering. The 95% confidence
+            interval is for the mean of the filtered samples. Defaults to
+            ``False``.
+        offload_per_iter (Optional[bool], optional): Controls CUDA offloading
+            between iterations. If ``None``, offload only when the device is
+            CUDA and more than one model is timed. If ``True`` and CUDA is
+            used with more than one model, move each model to CPU and call
+            ``torch.cuda.empty_cache()`` after every iteration. If ``False``,
+            all models stay on the device. Offloading lowers GPU peak memory
+            but can change allocator behavior and timings. Defaults to
+            ``None``.
         **kwargs (Any): Extra options filled by ``@auto_update_defaults``.
 
     Returns:
@@ -120,14 +145,16 @@ def get_inference_time(models :Union [Dict[str, nn.Module], List[nn.Module], nn.
 
     Note:
         Models are evaluated in a fair, interleaved order. Initial inference
-        runs often have high variance, so use ``skip_first >= 2``.
+        runs often have high variance, so use ``skip_first >= 2``. When
+        ``offload_per_iter=False`` and many large models do not fit on the GPU
+        together, set ``offload_per_iter=True`` to reduce GPU memory use.
 
     Examples:
         >>> model = nn.Sequential(nn.Conv2d(8, 16, 3, 1), nn.BatchNorm2d(16), nn.ReLU())
         >>> inp1 = torch.randn(1, 8, 24, 24)
         >>> out = get_inference_time(model, inp1, fancy_print=False, precision=6)
-        >>> out['model_1']
-        (0.000235, 0.000378)
+        >>> len(out['model_1']) == 2
+        True
         >>> out = get_inference_time(
         ...     model, inp1, fancy_print=False, frequency=10,
         ...     skip_first=3, skip_last=1, return_raw_nums=True,
@@ -170,7 +197,10 @@ def get_inference_time(models :Union [Dict[str, nn.Module], List[nn.Module], nn.
     ignore_list: List[str] = []
 
     orig_states = {k: (m.training, get_model_device(m)) for k, m in models.items()}
-    offload_per_iter = dev_is_cuda and len(models) > 1
+    if offload_per_iter is None:
+        offload_per_iter = dev_is_cuda and len(models) > 1
+    else:
+        offload_per_iter = bool(offload_per_iter) and dev_is_cuda and len(models) > 1
     cuda_ctx = (
         torch.cuda.device(torch_dev)
         if (dev_is_cuda and torch_dev.index is not None and torch.cuda.device_count() > 1)
@@ -284,26 +314,25 @@ def get_inference_time(models :Union [Dict[str, nn.Module], List[nn.Module], nn.
     for model_idx in out.keys():
         if model_idx not in ignore_list:
             valid_data = out[model_idx][(skip_first):(frequency-skip_last)]
-            valid_data = remove_outliers(valid_data, z_scores_t)
-            if include_percentiles:
-                sorted_data = sorted(valid_data)
-                mean = sum(valid_data)/len(valid_data)
-                var = sum((x-mean)**2 for x in valid_data)/len(valid_data)
-                std = var**0.5
-                out[model_idx] = {
-                    "mean": mean,
-                    "std": std,
-                    "p50": _percentile(sorted_data, 50),
-                    "p95": _percentile(sorted_data, 95),
-                    "p99": _percentile(sorted_data, 99),
-                }
-            elif not return_raw_nums:
-                mean = sum(valid_data)/len(valid_data)
-                var = sum((x-mean)**2 for x in valid_data)/len(valid_data)
-                std = var**0.5
-                out[model_idx] = mean, std
+            if return_raw_nums:
+                out[model_idx] = remove_outliers(valid_data, z_scores_t)
             else:
-                out[model_idx] = valid_data
+                filtered_data = remove_outliers(valid_data, z_scores_t)
+                mean, std = _mean_std(filtered_data)
+                if include_percentiles:
+                    sorted_data = sorted(valid_data)
+                    ci_low, ci_high = mean_confidence_interval(filtered_data, 0.95)
+                    out[model_idx] = {
+                        "mean": mean,
+                        "std": std,
+                        "ci95_low": ci_low,
+                        "ci95_high": ci_high,
+                        "p50": _percentile(sorted_data, 50),
+                        "p95": _percentile(sorted_data, 95),
+                        "p99": _percentile(sorted_data, 99),
+                    }
+                else:
+                    out[model_idx] = mean, std
         else:
             out[model_idx] = "OutOfMem"
 
@@ -447,32 +476,6 @@ def get_throughput(models :Union [Dict[str, nn.Module], List[nn.Module], nn.Modu
         fancy_printer(printable_out, title="throughput(samples/s)")
     return out
 
-
-# @auto_update_defaults
-# def calibrate_inf_param():
-#     '''
-#     automatically tune hyperParamerts frequency, skip_first, skip_last of get_inference_time function
-#     to decrease inference standard deviation as low as possible
-
-#     '''
-#     pass
-
-# @auto_update_defaults
-# def get_train_time():
-#     raise NotImplementedError
-
-# @auto_update_defaults
-# def get_IO_time(f: Callable[ ..., any,], frequency=30, skip_first=5, skip_last=3):
-
-#     pass
-
-# @auto_update_defaults
-# def get_inference_evaluation():#io time + model inference
-#     pass
-
-# @auto_update_defaults
-# def get_model_timing_summary():#io time + model inference
-#     pass
 
 class ExecutionTimer:
     r"""High-precision timing utility for Python and PyTorch workflows.
@@ -780,8 +783,9 @@ class ExecutionTimer:
         r"""Benchmark a callable across multiple runs with outlier removal.
 
         Executes optional unmeasured warmup iterations, records per-run durations,
-        filters statistical outliers using z-score thresholding, and returns summary
-        statistics in seconds.
+        filters statistical outliers using z-score thresholding for mean and
+        sample standard deviation, computes percentiles on all recorded runs,
+        and returns summary statistics in seconds.
 
         Args:
             func (Callable): Function or callable object (including ``nn.Module``)
@@ -794,8 +798,9 @@ class ExecutionTimer:
             print_result (bool, optional): If ``True``, prints summary statistics.
                 Defaults to ``True``.
             outlier_threshold (float, optional): Z-score threshold for outlier
-                removal. Use ``float('inf')`` to keep all runs. Must be ``>= 0``.
-                Defaults to ``3.0``.
+                removal before mean and standard deviation. Use
+                ``float('inf')`` to keep all runs. Must be ``>= 0``. Percentiles
+                are computed on all runs before filtering. Defaults to ``3.0``.
             cuda_sync (bool, optional): If ``True`` and CUDA is available,
                 synchronizes CUDA before and after each timed run (and after warmup).
                 Defaults to ``False``.
@@ -858,10 +863,9 @@ class ExecutionTimer:
             times.append(end - start)
 
         valid_data = remove_outliers(times, threshold=outlier_threshold)
-        mean = sum(valid_data) / len(valid_data)
-        var = sum((x - mean) ** 2 for x in valid_data) / len(valid_data)
-        std = var ** 0.5
-        sorted_data = sorted(valid_data)
+        mean, std = _mean_std(valid_data)
+        var = std ** 2
+        sorted_data = sorted(times)
         p50 = _percentile(sorted_data, 50)
         p95 = _percentile(sorted_data, 95)
         p99 = _percentile(sorted_data, 99)

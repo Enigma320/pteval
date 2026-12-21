@@ -86,22 +86,6 @@ def adjust_dict_vals(_dict: Dict[str, Any], num: Union[int, float], _precision: 
         Dict[str, Any]: A new dictionary with scaled values.
     """
 
-    # if isinstance(next(iter(_dict.values())), Tuple):# avg , std formating - for inferencing
-    #     for idx, item in _dict.items():
-    #         new_val_mean = item[0] if num==1 else item[0] / num
-    #         new_val_std = item[1] if num==1 else item[1] / num
-
-    #         new_val_mean = round(new_val_mean, _precision)
-    #         new_val_std = round(new_val_std, _precision)
-
-    #         _dict[idx] = f"{new_val_mean}±{new_val_std}"
-    # else:
-    #     for idx, val in _dict.items():
-    #         new_val = val if num==1 else val / num
-    #         _dict[idx] = round(new_val, _precision)
-
-    # return _dict
-
     result: Dict[str, Any] = {}
     for idx, val in _dict.items():
         if isinstance(val, tuple) and len(val) == 2 and all(isinstance(v, (int, float)) for v in val):
@@ -226,10 +210,11 @@ def get_numerical_unit(num_list:List, is_common_num=False)-> Tuple[Union[int, fl
             otherwise use ``'G'``. Defaults to ``False``.
 
     Returns:
-        Tuple[Union[int, float], str]: Divisor and unit symbol. Returns
-        ``(1, '')`` when no valid value is given. Values below ``1e3`` return
-        ``(1, '')``; then ``K``, ``M``, ``B`` or ``G``, and ``T`` for ``1e12``
-        and above.
+        Tuple[Union[int, float], str]: Divisor and unit symbol. Divisors are
+        decimal SI powers of 1000 (``1e3``, ``1e6``, ``1e9``, ``1e12``), not
+        binary powers of 1024. Returns ``(1, '')`` when no valid value is
+        given. Values below ``1e3`` return ``(1, '')``; then ``K``, ``M``,
+        ``B`` or ``G``, and ``T`` for ``1e12`` and above.
 
     Examples:
         >>> get_numerical_unit([1000, 2000, 3000])
@@ -251,27 +236,6 @@ def get_numerical_unit(num_list:List, is_common_num=False)-> Tuple[Union[int, fl
 
     mean = sum(valid_nums) / len(valid_nums)
 
-    '''
-    mapper = {
-        'K': 1e3,
-        'M': 1e6,
-        'B': 1e9,#in common numerical notation
-        'G': 1e9,
-        'T': 1e12,
-    }
-    '''
-    """
-        def format_size(x: int) -> str:
-        if x > 1e8:
-            return "{:.1f}G".format(x / 1e9)
-        if x > 1e5:
-            return "{:.1f}M".format(x / 1e6)
-        if x > 1e2:
-            return "{:.1f}K".format(x / 1e3)
-        return str(x)
-
-    """
-
     if mean < 1e3:
         return (div, symbol)
     elif mean >= 1e12:
@@ -284,6 +248,44 @@ def get_numerical_unit(num_list:List, is_common_num=False)-> Tuple[Union[int, fl
         div, symbol = 1e3, 'K'
 
     return div, symbol
+
+def get_byte_unit(num_list: List) -> Tuple[Union[int, float], str]:
+    r"""Choose a binary byte prefix from the mean of byte counts.
+
+    Uses IEC binary units with powers of 1024.
+
+    Args:
+        num_list (List): Byte values. Non-numeric and non-positive items are
+            ignored.
+
+    Returns:
+        Tuple[Union[int, float], str]: Divisor and binary prefix (``'Ki'``,
+        ``'Mi'``, ``'Gi'``, or ``'Ti'``). Append ``'B'`` to get ``'KiB'``,
+        ``'MiB'``, ``'GiB'``, or ``'TiB'``. Returns ``(1, '')`` when no valid
+        value is given or the mean is below 1024 bytes.
+
+    Examples:
+        >>> get_byte_unit([1024, 2048])
+        (1024, 'Ki')
+        >>> get_byte_unit([1024 ** 2])
+        (1048576, 'Mi')
+    """
+    valid_nums = [
+        x for x in num_list
+        if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0
+    ]
+    if not valid_nums:
+        return 1, ''
+    mean = sum(valid_nums) / len(valid_nums)
+    if mean < 1024:
+        return 1, ''
+    if mean >= 1024 ** 4:
+        return 1024 ** 4, 'Ti'
+    if mean >= 1024 ** 3:
+        return 1024 ** 3, 'Gi'
+    if mean >= 1024 ** 2:
+        return 1024 ** 2, 'Mi'
+    return 1024, 'Ki'
 
 def fancy_printer(inp_dic:dict, title:str ='Values', padding=(2,1), separate_rows=False)->None:
     r"""Print a dictionary as a formatted table.
@@ -326,7 +328,6 @@ def fancy_printer(inp_dic:dict, title:str ='Values', padding=(2,1), separate_row
 
     is_f_row = True # is the first row
     for k, v in inp_dic.items():
-        #print(sepR.replace('-','=')) if is_f_row  else print(sepR); is_f_row = False
         if separate_rows and not is_f_row:
             print(sepR)
         is_f_row = False
@@ -384,6 +385,7 @@ def export_table(
     export_format: str = "markdown",
     path: Optional[str] = None,
     headers: Optional[Dict[str, str]] = None,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> str:
     r"""Convert an ``evaluate_models`` result dictionary to a report-ready table string.
 
@@ -403,6 +405,11 @@ def export_table(
         headers (Dict[str, str], optional): Optional display names keyed by metric
             name (for example ``{"size": "Size(KB)"}``). These labels are used
             in exported headers and JSON keys. Defaults to ``None``.
+        metadata (Dict[str, Any], optional): Optional environment metadata,
+            for example from :func:`pteval.tools.get_environment_info`. JSON
+            output adds it as the top-level key ``"_environment"``. LaTeX
+            output adds one comment line per key before the table. CSV and
+            Markdown output ignore it. Defaults to ``None``.
 
     Returns:
         str: The table as text.
@@ -445,6 +452,8 @@ def export_table(
             }
             for model in model_names
         }
+        if metadata:
+            payload["_environment"] = metadata
         text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     elif fmt == "csv":
         import csv
@@ -489,7 +498,16 @@ def export_table(
         text = "\n".join(lines) + "\n"
     else:
         col_spec = "l" + "r" * len(metric_names)
-        lines = [
+        comment_lines: List[str] = []
+        if metadata:
+            for key, value in metadata.items():
+                safe_value = (
+                    "None"
+                    if value is None
+                    else str(value).replace("\r", " ").replace("\n", " ").replace("%", r"\%")
+                )
+                comment_lines.append(f"% pteval-environment {key}: {safe_value}")
+        lines = comment_lines + [
             r"\begin{tabular}{" + col_spec + "}",
             r"\hline",
             " & ".join(_latex_escape(v) for v in ["Model", *display_names]) + r" \\",
@@ -574,7 +592,7 @@ def parse_parameter_details(
     out: Dict[str, str] = defaultdict(str)
     out["Total"] = formatter(parameter_sizes.get("", 0))
 
-    def crowl_hierarchy(depth: int, prefix: str) -> None:
+    def crawl_hierarchy(depth: int, prefix: str) -> None:
         """Traverse parameter hierarchy up to ``max_depth``."""
         if depth >= max_depth:
             return
@@ -589,85 +607,9 @@ def parse_parameter_details(
                     out[filler + param_name] = val
                 else:
                     out[filler + param_name] = filler + formatter(num_par)
-                    crowl_hierarchy(depth + 1, param_name + ".")
+                    crawl_hierarchy(depth + 1, param_name + ".")
 
-    crowl_hierarchy(0, "")
+    crawl_hierarchy(0, "")
     out.pop(" ", None)
 
     return dict(out)
-
-# def parse_parameter_details(
-#     model: nn.Module,
-#     max_depth: int = 3,
-#     auto_unit: bool = True,
-#     report_shapes: bool = True,
-#     precision: int = 2,
-#     trainable_only: bool = True,
-# ) -> Dict[str, str]:
-#     """
-#         Build a hierarchical parameter-count table for ``model`` (inspired by fvcore).
-#     """
-#     parameter_sizes = defaultdict(int)
-#     parameter_shapes = {}
-
-#     for full_name, param in model.named_parameters():
-#         if trainable_only and not param.requires_grad:
-#             continue
-#         parameter_shapes[full_name] = tuple(param.shape)
-#         param_size = param.numel()
-
-#     #for full_name, param in model.named_parameters():
-#     #    param_size = param.numel()
-#         name_parts = full_name.split(".")
-
-#         for i in range(len(name_parts) + 1):
-#             prefix = ".".join(name_parts[:i])
-#             parameter_sizes[prefix] += param_size
-#     def formatter(num):
-#             return str(num)
-
-#     if auto_unit:
-#         def formatter(num):
-#             div, symb = get_numerical_unit([num], is_common_num=True)
-#             return str(round(num / div, precision))+ symb if div > 1 else str(num)
-
-#     out = defaultdict(str)
-#     parameter_shapes = {param_name: tuple(param.shape) for param_name, param in model.named_parameters()}
-#     out["Total"] = formatter(parameter_sizes.get("", 0))
-
-#     def crowl_hierarchy(depth: int, prefix: str):
-#         """ for better view in limit number of layers"""
-#         if depth >= max_depth:
-#             return
-#         for param_name, num_par in parameter_sizes.items():
-#             if param_name.count(".") == depth and param_name.startswith(prefix):
-#                 filler = " " * (depth + 1)
-
-#                 if param_name in parameter_shapes:
-#                     val = filler + formatter(num_par)
-#                     if report_shapes:
-#                         val+= " "+ str(parameter_shapes[param_name])
-#                     out.update({filler + param_name: val})
-#                     #out.update({filler + param_name+" T": filler + formatter(num_par)})
-#                 else:
-#                     out.update({filler + param_name: filler + formatter(num_par)})
-#                     crowl_hierarchy(depth + 1, param_name + ".")
-
-
-#     crowl_hierarchy(0, "")
-#     out.pop(" ", None)
-
-#     return out
-
-# def floating_decimals(num, dec)->str:
-#     """ This function justifis float decimal Points/precision for :attr:`num` by :attr:`dec`"""
-
-#     if dec is None:
-#         return str(num)
-#     elif not isinstance(dec, int):
-#         raise ValueError(f"Expected int decimals but got [{type(dec)}]")
-#     if not isinstance(num, float):
-#         num = float(num)
-
-#     prc = "{:."+str(dec)+"f}"
-#     return prc.format(num)

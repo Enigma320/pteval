@@ -27,6 +27,11 @@
 - **Non-destructive profiling:** Automatically restores each model's original `train`/`eval` mode and device after evaluation.
 - **Hugging Face & multi-input ready:** Supports `**inputs` / `BatchEncoding` (`model_wrapper`, tokenizers, `.generate()`) and multi-input tuples/lists out of the box.
 - **Paper-ready exports:** Export tables directly to LaTeX, Markdown, CSV, and JSON with units preserved in headers.
+- **Reproducibility metadata (`get_environment_info`):** Capture Python, PyTorch, CUDA, cuDNN, GPU, CPU, thread, TF32/cuDNN flags, AMP dtype, and warmup/run counts. JSON exports embed this block, and LaTeX exports can add it as comments.
+- **Derived efficiency metrics:** `effective_gflops` (GFLOP/s), `throughput_per_gb_vram` (samples/s/GB), and tail ratio (`p99 / p50`) are computed from measured values at no extra runtime cost.
+- **Statistical comparison (`compare_models`):** 95% confidence intervals on latency, pairwise Welch t-tests with Holm-Bonferroni adjusted p-values, effect sizes (Cohen's `d`, Hedges' `g`), and relative speedup percent show whether model A is statistically and practically faster than model B.
+- **Runtime comparison (`compare_runtimes`, `build_runtime_variants`):** Compare eager PyTorch against `torch.compile`, AMP, FP16, BF16, INT8, ONNX Runtime, and INT8 ONNX in one table. Reports latency percentiles, speedup, compile overhead, break-even runs, optional significance tests, environment metadata, and output drift (`max_abs_err`, `mean_abs_err`, `cosine_sim`, `top1_match`).
+- **Batch-size scaling (`get_max_batch_size`, `sweep_batch_sizes`):** Binary search for the largest OOM-free batch size, or sweep `[1, 2, 4, 8, ...]` for latency-throughput Pareto curves.
 - **Broad hardware & legacy support:** Runs on CPU, CUDA, Apple MPS, and Intel XPU with **Python >= 3.8** and **PyTorch >= 1.6** (`torch` is the only core dependency).
 - **Scoped config & timers:** Control defaults via `tools_cfg.override(...)` / `tools_cfg.reset()` and time custom blocks with `ExecutionTimer`.
 
@@ -42,7 +47,7 @@ pip install pteval
 Install a specific version:
 
 ```bash
-pip install pteval==1.0.3
+pip install pteval==1.2.0
 ```
 
 PyPI page: https://pypi.org/project/pteval/
@@ -50,9 +55,10 @@ PyPI page: https://pypi.org/project/pteval/
 Optional libraries:
 
 ```bash
-pip install pteval[flops]   # calflops: FLOPs and MACs
-pip install pteval[macs]    # thop: MACs only
-pip install pteval[all]     # both
+pip install pteval[flops]    # calflops: FLOPs and MACs
+pip install pteval[macs]     # thop: MACs only
+pip install pteval[runtimes] # onnx + onnxruntime: ONNX and INT8 ONNX variants
+pip install pteval[all]      # calflops, thop, onnx, and onnxruntime
 ```
 
 ## Quick start
@@ -108,6 +114,11 @@ tools.get_flops(model, x)                  # needs calflops
 tools.get_gpu_mem_usage(model, x, peak=True)          # needs CUDA
 tools.get_inference_time(model, x)         # (mean, std) in ms
 tools.get_throughput(model, x)             # samples/second
+tools.get_environment_info()               # reproducibility metadata
+tools.compare_models(models, inputs)       # 95% CI and Welch t-test
+tools.get_max_batch_size(model, x)         # largest OOM-free batch size
+tools.sweep_batch_sizes(model, x)          # latency/throughput per batch
+tools.compare_runtimes(model, x)           # eager vs compile, AMP, INT8, ONNX
 ```
 
 | Function | Metric | Needs |
@@ -120,6 +131,13 @@ tools.get_throughput(model, x)             # samples/second
 | `get_gpu_mem_usage` | GPU memory during inference | CUDA |
 | `get_inference_time` | Inference time in ms | - |
 | `get_throughput` | Throughput in samples/second | - |
+| `get_environment_info` | Software, hardware, and timing metadata | - |
+| `compare_models` | 95% confidence intervals and Welch t-test | - |
+| `get_max_batch_size` | Largest OOM-free batch size | - |
+| `sweep_batch_sizes` | Latency and throughput per batch size | - |
+| `build_runtime_variants` | Eager, compile, AMP, FP16, BF16, INT8, ONNX variants | `onnx` + `onnxruntime` for ONNX |
+| `compare_runtimes` | Latency, speedup, overhead, and output drift per runtime | `onnx` + `onnxruntime` for ONNX |
+| `get_output_drift` | Max-abs error and cosine similarity vs. reference | - |
 
 Models can be one `nn.Module`, a list, or a dictionary of named models. Inputs
 follow the same rule. A list of models uses the same input for each model.
@@ -211,6 +229,125 @@ print(export_table(result, export_format="json"))
 print(export_table(result, export_format="csv"))
 ```
 
+## Reproducibility and statistics
+
+Capture environment metadata for papers and benchmark logs:
+
+```python
+info = tools.get_environment_info(
+    device="cuda:0", use_amp=True, amp_dtype=torch.float16,
+    frequency=25, skip_first=3, skip_last=2,
+)
+```
+
+JSON exports from `evaluate_models` include this block under `_environment`. Add
+`include_latex_comments=True` to put it in LaTeX comments.
+
+`get_inference_time(..., include_percentiles=True)` also returns `ci95_low` and
+`ci95_high` for the mean latency. `compare_models` tests pairs of models with
+Welch's t-test on raw runs:
+
+```python
+comparison = tools.compare_models(
+    {"small": small_model, "large": large_model},
+    inputs={"small": x, "large": x},
+    device="cpu",
+    frequency=25,
+    fancy_print=False,
+)
+print(comparison["pairs"]["small vs large"]["p_value"])
+```
+
+`evaluate_models` also adds derived columns when the source metrics are
+available: `effective_gflops` (FLOPs / latency in GFLOP/s),
+`throughput_per_gb_vram` (samples/s per decimal GB, SI, of GPU memory), and
+`<latency>_tail_ratio` (`p99 / p50`). `size` and `gpu_mem` columns use IEC
+binary units (KiB, MiB, GiB); `throughput_per_gb_vram` uses decimal GB (SI)
+and is labeled `GB, SI`.
+
+## Batch-size scaling
+
+Find the largest OOM-free batch size with binary search:
+
+```python
+best = tools.get_max_batch_size(model, x, device="cpu", max_batch_size=256)
+```
+
+Sweep batch sizes for latency-throughput Pareto curves:
+
+```python
+curve = tools.sweep_batch_sizes(
+    model, x, device="cpu", max_batch_size=64,
+    frequency=20, skip_first=3, skip_last=2, fancy_print=False,
+)
+for point in curve["model_1"]:
+    print(point["batch_size"], point["latency_ms"], point["throughput_samples_per_s"])
+```
+
+## Runtime comparison
+
+Compare eager PyTorch with compiled, quantized, and ONNX Runtime variants of
+one model:
+
+```bash
+pip install pteval[runtimes]  # needed for ONNX and INT8 ONNX variants
+```
+
+```python
+import torch
+import torch.nn as nn
+from pteval import compare_runtimes
+
+model = nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 4))
+x = torch.randn(4, 8)
+
+result = compare_runtimes(
+    model,
+    x,
+    runtimes=("eager", "compile", "amp", "int8", "onnx"),
+    device="cpu",
+    frequency=30,
+    skip_first=5,
+    skip_last=2,
+    compute_significance=True,
+    include_environment=True,
+    fancy_print=False,
+)
+```
+
+`runtimes` must include `eager` as the baseline. Supported names are `eager`,
+`compile`, `amp`, `fp16`, `bf16`, `int8`, `onnx`, and `onnx_int8`. The `int8`
+variant runs on CPU only; `onnx_int8` works with ONNX Runtime on CPU and CUDA.
+
+The result includes latency statistics and percentiles, `size`, optional
+throughput, `speedup`, `compile_overhead_ms`, `breakeven_runs` (how many
+steady-state runs repay compile overhead), and output drift against eager:
+`max_abs_err`, `mean_abs_err`, `cosine_sim`, and `top1_match` when it applies.
+With `compute_significance=True`, `p_value` and `significant` compare each
+runtime against eager with a Welch t-test. Use `z_scores_t` to set the outlier
+threshold. With `include_environment=True`, the result includes the
+`environment` dictionary. Set `export_format` to `csv`, `markdown`, `latex`,
+or `json`, and `export_path` to write a table. The `environment` key is never
+rendered as a table column.
+
+You can also build variants directly and compare outputs:
+
+```python
+from pteval import ONNXRuntimeWrapper, build_runtime_variants, get_output_drift
+
+variants = build_runtime_variants(
+    model, x, runtimes=("eager", "compile", "onnx"), device="cpu"
+)
+drift = get_output_drift(variants["eager"], {"onnx": variants["onnx"]}, x)
+print(drift["onnx"]["max_abs_err"])
+
+with ONNXRuntimeWrapper(model, x, device="cpu") as wrapper:
+    y = wrapper(x)
+```
+
+`torch.compile` needs PyTorch >= 2.0. ONNX export and ONNX Runtime need the
+optional `onnx` and `onnxruntime` packages from `pteval[runtimes]`.
+
 ## Global settings
 
 `tools_cfg` sets the default values of the tool functions. Use `override` for a
@@ -298,10 +435,6 @@ MIT. See `LICENSE`.
 
 Source code: https://github.com/Enigma320/pteval
 
-## TODO
-
-- **Unified cross-runtime benchmarking (PyTorch vs. `torch.compile`, ONNX Runtime, TensorRT, and INT8/FP16 quantization):** Bridge the gap between research and MLOps by comparing eager PyTorch models against compiled, exported, and quantized runtimes side by side in a single command—reporting latency
-
 ## Citation
 
 If you use `pteval` in your research or engineering benchmarks, please cite it:
@@ -310,7 +443,8 @@ If you use `pteval` in your research or engineering benchmarks, please cite it:
 @software{amjadi_kolour_pteval,
   author  = {Amjadi Kolour, Mahdi},
   title   = {pteval: A PyTorch Model Evaluation Toolkit},
-  url     = {[https://github.com/Enigma320/pteval](https://github.com/Enigma320/pteval)},
-  version = {1.0.3},
+  url     = {https://github.com/Enigma320/pteval},
+  version = {1.2.0},
   year    = {2026}
 }
+```

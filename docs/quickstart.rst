@@ -69,6 +69,10 @@ Each metric is also a standalone function in :mod:`~pteval.tools`.
    tools.get_gpu_mem_usage(model, x, peak=True)  # needs CUDA
    tools.get_inference_time(model, x)            # (mean, std) in ms
    tools.get_throughput(model, x)                # samples/second
+   tools.get_environment_info()                  # reproducibility metadata
+   tools.compare_models(models, inputs)          # 95% CI and Welch t-test
+   tools.get_max_batch_size(model, x)            # largest OOM-free batch
+   tools.sweep_batch_sizes(model, x)             # Pareto curve points
 
 .. list-table::
    :header-rows: 1
@@ -100,6 +104,18 @@ Each metric is also a standalone function in :mod:`~pteval.tools`.
      - --
    * - ``get_throughput``
      - Throughput in samples/second
+     - --
+   * - ``get_environment_info``
+     - Software, hardware, and timing metadata
+     - --
+   * - ``compare_models``
+     - 95% confidence intervals and Welch t-test
+     - --
+   * - ``get_max_batch_size``
+     - Largest OOM-free batch size
+     - --
+   * - ``sweep_batch_sizes``
+     - Latency and throughput per batch size
      - --
 
 Models and inputs

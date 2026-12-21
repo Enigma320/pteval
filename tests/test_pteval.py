@@ -403,12 +403,17 @@ class ptevalTestCase(unittest.TestCase):
 
     def test_input_handler_missing_keys(self):
         """Ensure input_handler removes all models missing inputs without crashing."""
+        import warnings
+
         from pteval.utils import input_handler
 
         models = {"m1": nn.Linear(4, 2), "m2": nn.Linear(4, 2), "m3": nn.Linear(4, 2)}
         inputs = {"m2": torch.randn(1, 4)}
-        input_handler(models, inputs, auto_unpacking=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            input_handler(models, inputs, auto_unpacking=False)
         self.assertEqual(list(models.keys()), ["m2"])
+        self.assertEqual(len(caught), 2)
 
         # Empty models must not raise UnboundLocalError.
         empty_models = {}

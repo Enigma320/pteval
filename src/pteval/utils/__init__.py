@@ -6,6 +6,7 @@ from .device import (
     find_tensor_device,
     get_available_devices,
     get_available_metrics,
+    get_environment_info,
     get_model_device,
     metrics,
     mps_available,
@@ -21,6 +22,7 @@ from .formatting import (
     export_table,
     fancy_printer,
     fx_str_len,
+    get_byte_unit,
     get_numerical_unit,
     get_time_unit,
     numerical_unit_to_num,
@@ -36,7 +38,15 @@ from .handlers import (
     model_wrapper,
     reconstruct_model,
 )
-from .stats import flatten_iter, remove_outliers
+from .stats import (
+    effective_gflops,
+    flatten_iter,
+    mean_confidence_interval,
+    remove_outliers,
+    tail_ratio,
+    throughput_per_gb,
+    welch_t_test,
+)
 
 __all__ = [
     # device & env
@@ -46,6 +56,7 @@ __all__ = [
     "require_cuda",
     "get_available_devices",
     "get_available_metrics",
+    "get_environment_info",
     "push_to_device",
     "find_tensor_device",
     "devices",
@@ -64,6 +75,7 @@ __all__ = [
     "time_unit_to_millisecond",
     "get_time_unit",
     "get_numerical_unit",
+    "get_byte_unit",
     "fancy_printer",
     "export_table",
     "parse_parameter_details",
@@ -78,4 +90,9 @@ __all__ = [
     # stats
     "flatten_iter",
     "remove_outliers",
+    "mean_confidence_interval",
+    "welch_t_test",
+    "effective_gflops",
+    "throughput_per_gb",
+    "tail_ratio",
 ]

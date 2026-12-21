@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from .tools import (
     get_count_par,
+    get_environment_info,
     get_flops,
     get_gpu_mem_usage,
     get_inference_time,
@@ -25,13 +26,17 @@ from .utils import (
     adjust_dict_vals,
     cprint,
     device_handler,
+    effective_gflops,
     export_table,
     fx_str_len,
+    get_byte_unit,
     get_numerical_unit,
     get_time_unit,
     input_handler,
     metrics_handler,
     model_handler,
+    tail_ratio,
+    throughput_per_gb,
 )
 from .utils.formatting import normalize_export_format
 
@@ -60,7 +65,10 @@ def evaluate_models(
     z_scores_t:             float = 2.5,
     include_throughput:     bool = False,
     include_percentiles:    bool = False,
+    include_latex_comments: bool = False,
     return_raw:             bool = False,
+    offload_per_iter:       Optional[bool] = None,
+    include_buffers:        bool = True,
     fancy_print:            bool = True,
     ) -> Dict[str, Dict[str, Any]]:
 
@@ -102,13 +110,25 @@ def evaluate_models(
             - ``'num_par'``: Total number of learnable parameters
             - ``'inf_cpu'``: Inference time on CPU
             - ``'inf_gpu'``: Inference time on GPU (requires CUDA & GPU)
-            - ``'gpu_mem'``: CUDA GPU memory usage during inference (requires CUDA & GPU)
+            - ``'gpu_mem'``: CUDA GPU memory usage during inference in bytes
+              (requires CUDA & GPU; scaled with IEC binary units)
             - ``'macs'``: Total number of estimated MACs (requires ``calflops`` or ``thop``)
             - ``'flops'``: Total number of estimated FLOPs (requires ``calflops``)
-            - ``'size'``: Estimated model storage size
+            - ``'size'``: Estimated model storage size in bytes (scaled with
+              IEC binary units)
             - ``'throughput'``, ``'throughput_cpu'``, ``'throughput_gpu'``: Throughput
               in samples per second. Reuses latency measured for ``inf_cpu`` or
               ``inf_gpu``.
+
+            Derived metrics are added from measured values at no extra runtime
+            cost. When FLOPs and a latency metric are present,
+            ``'effective_gflops'`` reports FLOPs per second of measured latency
+            in GFLOP/s. When throughput and ``'gpu_mem'`` are present,
+            ``'throughput_per_gb_vram'`` reports samples per second per decimal
+            GB (SI, ``1e9`` bytes) of GPU memory. When
+            ``include_percentiles=True``, each latency
+            key gets ``<key>_tail_ratio`` (``p99 / p50``), and
+            ``<key>_ci95_low`` / ``<key>_ci95_high`` columns are added.
 
             If ``None``, all available metrics are used. See :mod:`pteval.tools`.
             Defaults to ``None``.
@@ -128,7 +148,10 @@ def evaluate_models(
             Defaults to ``True``.
         smart_units_format (bool, optional): Whether to automatically convert
             values into proper units (e.g., MB, GB, and K, M, B and ns, µs, ms).
-            Defaults to ``True``.
+            Byte values (``'size'`` and ``'gpu_mem'``) use IEC binary units
+            (powers of 1024: KiB, MiB, GiB, TiB). The derived
+            ``'throughput_per_gb_vram'`` metric keeps decimal GB (SI, ``1e9``
+            bytes) and is labeled ``GB, SI``. Defaults to ``True``.
         precision (int, optional): Floating point precision for printed values.
             Defaults to ``3``.
         inputs_auto_unpacking (bool, optional): Mostly used for transformer
@@ -162,9 +185,24 @@ def evaluate_models(
             throughput in samples/second. It reuses the measured ``inf_cpu`` /
             ``inf_gpu`` latency and inferred batch size. Defaults to ``False``.
         include_percentiles (bool, optional): If ``True``, also reports ``p50``,
-            ``p95``, and ``p99`` latency columns. Defaults to ``False``.
+            ``p95``, and ``p99`` latency columns, the 95% confidence interval
+            for the mean latency, and the tail ratio ``p99 / p50``. Defaults to
+            ``False``.
+        include_latex_comments (bool, optional): If ``True`` and
+            ``export_format='latex'``, add environment metadata lines as LaTeX
+            comments before the table. JSON exports always include the
+            environment metadata under the top-level ``"_environment"`` key.
+            Defaults to ``False``.
         return_raw (bool, optional): If ``True``, returns unscaled raw values
             instead of scaled display values. Defaults to ``False``.
+        offload_per_iter (bool, optional): Forwarded to
+            :func:`get_inference_time` for ``inf_cpu``, ``inf_gpu``, and
+            throughput measurements. If ``None``, models are offloaded to CPU
+            after each iteration only when CUDA is used with more than one
+            model. If ``False``, all models stay resident on the device.
+            Defaults to ``None``.
+        include_buffers (bool, optional): Forwarded to :func:`get_size`. If
+            ``True``, include model buffers in ``'size'``. Defaults to ``True``.
         fancy_print (bool, optional): If ``False``, do not print the results
             table or exported table to stdout. Defaults to ``True``.
 
@@ -284,6 +322,38 @@ def evaluate_models(
                 raw_result[p_key] = p_values
                 full_result[p_key] = adjust_dict_vals(p_values, div, precision)
                 columns.append((p_key, p_key + '(' + symbol + ')'))
+            for ci_key_name in ("ci95_low", "ci95_high"):
+                if not any(
+                    isinstance(item, dict) and ci_key_name in item
+                    for item in values.values()
+                ):
+                    continue
+                ci_key = key + "_" + ci_key_name
+                ci_values = {
+                    model_name: (
+                        item[ci_key_name]
+                        if isinstance(item, dict) and ci_key_name in item
+                        else (None if isinstance(item, dict) else item)
+                    )
+                    for model_name, item in values.items()
+                }
+                raw_result[ci_key] = ci_values
+                full_result[ci_key] = adjust_dict_vals(ci_values, div, precision)
+                columns.append((ci_key, ci_key + '(' + symbol + ')'))
+            tr_values: Dict[str, Any] = {}
+            for model_name, item in values.items():
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("p99"), (int, float))
+                    and isinstance(item.get("p50"), (int, float))
+                ):
+                    tr_values[model_name] = tail_ratio(item["p99"], item["p50"])
+                else:
+                    tr_values[model_name] = item
+            tr_key = key + "_tail_ratio"
+            raw_result[tr_key] = tr_values
+            full_result[tr_key] = adjust_dict_vals(tr_values, 1, precision)
+            columns.append((tr_key, tr_key + '(p99/p50)'))
 
     def _batch_size_for(model_name: str) -> Optional[int]:
         if models_inp is None:
@@ -332,6 +402,7 @@ def evaluate_models(
                 models, models_inp, "cpu", False, frequency_inference,
                 skip_first_inference, skip_last_inference, precision,
                 z_scores_t=z_scores_t, include_percentiles=include_percentiles,
+                offload_per_iter=offload_per_iter,
                 use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
             )
             div, symbol = (1, 'ms')
@@ -349,6 +420,7 @@ def evaluate_models(
                         models, models_inp, dev, False, frequency_inference,
                         skip_first_inference, skip_last_inference, precision,
                         z_scores_t=z_scores_t, include_percentiles=include_percentiles,
+                        offload_per_iter=offload_per_iter,
                         use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
                     )
                     per_dev.append((key, values))
@@ -364,6 +436,7 @@ def evaluate_models(
                     models, models_inp, _gpu_devs[0], False,
                     frequency_inference, skip_first_inference, skip_last_inference, precision,
                     z_scores_t=z_scores_t, include_percentiles=include_percentiles,
+                    offload_per_iter=offload_per_iter,
                     use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
                 )
                 div, symbol = (1, 'ms')
@@ -388,11 +461,11 @@ def evaluate_models(
                     if smart_units_format:
                         _mean_vals.extend(values.values())
                 if smart_units_format:
-                    div, symbol = get_numerical_unit(_mean_vals)
+                    div, symbol = get_byte_unit(_mean_vals)
                 for key, values in per_dev:
                     raw_result[key] = dict(values)
                     full_result[key] = adjust_dict_vals(values, div, precision)
-                    columns.append((key, key + '(' + symbol + 'B)'))
+                    columns.append((key, key + '(' + symbol + 'B, IEC)'))
             else:
                 values = get_gpu_mem_usage(
                     models, mem_inputs, fancy_print=False, device=_cuda_devs[0],
@@ -400,10 +473,10 @@ def evaluate_models(
                     **_tool_kwargs,
                 )
                 if smart_units_format:
-                    div, symbol = get_numerical_unit(values.values())
+                    div, symbol = get_byte_unit(values.values())
                 raw_result['gpu_mem'] = dict(values)
                 full_result['gpu_mem'] = adjust_dict_vals(values, div, precision)
-                columns.append(('gpu_mem', 'mem_gpu(' + symbol + 'B)'))
+                columns.append(('gpu_mem', 'mem_gpu(' + symbol + 'B, IEC)'))
 
         elif metric == 'num_par':
             values = get_count_par(
@@ -420,13 +493,15 @@ def evaluate_models(
             columns.append(('num_par', label))
 
         elif metric == 'size':
-            values = get_size(models, fancy_print=False, **_tool_kwargs)
+            values = get_size(
+                models, fancy_print=False, include_buffers=include_buffers, **_tool_kwargs
+            )
             div, symbol = 1, ''
             if smart_units_format:
-                div, symbol = get_numerical_unit(values.values())
+                div, symbol = get_byte_unit(values.values())
             raw_result['size'] = dict(values)
             full_result['size'] = adjust_dict_vals(values, div, precision)
-            columns.append(('size', 'Size(' + symbol + 'B)'))
+            columns.append(('size', 'Size(' + symbol + 'B, IEC)'))
 
         elif metric == 'flops':
             values = get_flops(models, models_inp, fancy_print=False, **_tool_kwargs)
@@ -469,6 +544,7 @@ def evaluate_models(
                 models, models_inp, "cpu", False, frequency_inference,
                 skip_first_inference, skip_last_inference, precision,
                 z_scores_t=z_scores_t, include_percentiles=include_percentiles,
+                offload_per_iter=offload_per_iter,
                 use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
             )
             latency_raw['inf_cpu'] = values
@@ -481,6 +557,7 @@ def evaluate_models(
                     models, models_inp, dev, False, frequency_inference,
                     skip_first_inference, skip_last_inference, precision,
                     z_scores_t=z_scores_t, include_percentiles=include_percentiles,
+                    offload_per_iter=offload_per_iter,
                     use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
                 )
                 latency_raw[latency_key] = values
@@ -488,6 +565,82 @@ def evaluate_models(
                 ('throughput_gpu[' + dev + ']') if _has_multiple_gpu else 'throughput_gpu'
             )
             _store_throughput(tp_key, latency_raw[latency_key])
+
+    def _mean_from_latency(item: Any) -> Optional[float]:
+        value = item.get("mean") if isinstance(item, dict) else (
+            item[0] if isinstance(item, tuple) and len(item) == 2 else None
+        )
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return None
+
+    def _store_derived(key: str, values: Dict[str, Any], label: str) -> None:
+        rounded: Dict[str, Any] = {}
+        for model_name, item in values.items():
+            if isinstance(item, float) and math.isfinite(item):
+                rounded[model_name] = round(item, precision)
+            else:
+                rounded[model_name] = item
+        full_result[key] = rounded
+        raw_result[key] = dict(values)
+        columns.append((key, label))
+
+    latency_keys = [
+        k for k in raw_result
+        if k == "inf_cpu" or k == "inf_gpu" or k.startswith("inf_gpu[")
+    ]
+    if "flops" in raw_result and latency_keys:
+        lat_key = next((k for k in latency_keys if k.startswith("inf_gpu")), latency_keys[0])
+        flops_values = raw_result["flops"]
+        latency_values = raw_result[lat_key]
+        derived: Dict[str, Any] = {}
+        for model_name, flops_value in flops_values.items():
+            latency_mean = _mean_from_latency(latency_values.get(model_name))
+            if (
+                isinstance(flops_value, (int, float))
+                and not isinstance(flops_value, bool)
+                and flops_value >= 0
+                and latency_mean is not None
+                and latency_mean > 0
+            ):
+                derived[model_name] = effective_gflops(float(flops_value), latency_mean)
+            elif isinstance(flops_value, str):
+                derived[model_name] = flops_value
+            else:
+                derived[model_name] = latency_values.get(model_name)
+        _store_derived("effective_gflops", derived, "effective_gflops(GFLOP/s)")
+
+    tp_keys = [
+        k for k in raw_result
+        if k == "throughput_gpu" or k == "throughput" or k == "throughput_cpu"
+        or k.startswith("throughput_gpu[")
+    ]
+    mem_keys = [k for k in raw_result if k == "gpu_mem" or k.startswith("gpu_mem[")]
+    if tp_keys and mem_keys:
+        tp_key = next((k for k in tp_keys if k.startswith("throughput_gpu")), tp_keys[0])
+        mem_key = "gpu_mem" if "gpu_mem" in mem_keys else mem_keys[0]
+        tp_values = raw_result[tp_key]
+        mem_values = raw_result[mem_key]
+        derived = {}
+        for model_name, tp_value in tp_values.items():
+            mem_value = mem_values.get(model_name)
+            if (
+                isinstance(tp_value, (int, float))
+                and not isinstance(tp_value, bool)
+                and tp_value >= 0
+                and isinstance(mem_value, (int, float))
+                and not isinstance(mem_value, bool)
+                and mem_value > 0
+            ):
+                derived[model_name] = throughput_per_gb(float(tp_value), float(mem_value))
+            elif isinstance(tp_value, str):
+                derived[model_name] = tp_value
+            else:
+                derived[model_name] = mem_value
+        _store_derived(
+            "throughput_per_gb_vram", derived,
+            "throughput_per_gb_vram(samples/s/GB, SI)",
+        )
 
     if fancy_print:
         widths = []
@@ -520,12 +673,28 @@ def evaluate_models(
 
     if export_format is not None:
         export_headers = {key: label for key, label in columns}
+        export_fmt = normalize_export_format(export_format)
+        metadata = None
+        if export_fmt == "json" or (export_fmt == "latex" and include_latex_comments):
+            env_device = next(
+                (d for d in resolved_devices if "cuda" in d),
+                resolved_devices[0] if resolved_devices else None,
+            )
+            metadata = get_environment_info(
+                device=env_device,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+                frequency=frequency_inference,
+                skip_first=skip_first_inference,
+                skip_last=skip_last_inference,
+            )
         exported = export_table(
             full_result,
             list(models.keys()),
             export_format,
             export_path,
             headers=export_headers,
+            metadata=metadata,
         )
         if export_path is None and fancy_print:
             print()

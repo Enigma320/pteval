@@ -222,6 +222,31 @@ def test_get_gpu_mem_usage_torch_device_and_inputs_none():
     assert model.cpu_calls >= 2
 
 
+def test_get_gpu_mem_usage_reserved_baseline_uses_memory_reserved():
+    model = NoOpDeviceModel()
+    x = torch.randn(1, 4)
+    with patch("torch.cuda.is_available", return_value=True), patch(
+        "torch.cuda.device_count", return_value=1
+    ), patch("torch.cuda.synchronize"), patch(
+        "torch.cuda.empty_cache"
+    ), patch(
+        "torch.cuda.memory_reserved", side_effect=[100, 356]
+    ) as reserved_mock, patch(
+        "torch.cuda.memory_allocated",
+        side_effect=AssertionError("memory_allocated should not be called"),
+    ), patch("pteval.tools.memory.push_to_device", side_effect=lambda data, dev: data):
+        result = tools.get_gpu_mem_usage(
+            model,
+            x,
+            device="cuda:0",
+            fancy_print=False,
+            reserved=True,
+        )
+
+    assert result == {"model_1": 256}
+    assert reserved_mock.call_count == 2
+
+
 def test_get_gpu_mem_usage_forwards_use_amp_and_amp_dtype():
     model = NoOpDeviceModel()
     x = torch.randn(1, 4)
@@ -343,6 +368,66 @@ def test_get_inference_time_multi_model_cuda_offload_per_iteration():
             frequency=3,
             skip_first=1,
             skip_last=1,
+            offload_per_iter=True,
+        )
+
+    assert result["m1"] == pytest.approx((2.0, 0.0))
+    assert result["m2"] == pytest.approx((2.0, 0.0))
+    for model in (m1, m2):
+        cuda_calls = [call for call in model.to_calls if call.startswith("cuda")]
+        cpu_calls = [call for call in model.to_calls if call == "cpu"]
+        assert len(cuda_calls) == 3
+        assert len(cpu_calls) >= 3
+
+
+def test_get_inference_time_multi_model_cuda_offload_per_iter_false_keeps_models_resident():
+    m1, m2 = NoOpDeviceModel(), NoOpDeviceModel()
+    x = torch.randn(1, 4)
+    with patch("torch.cuda.is_available", return_value=True), patch(
+        "torch.cuda.device_count", return_value=1
+    ), patch("torch.cuda.synchronize"), patch(
+        "torch.cuda.empty_cache"
+    ), patch("torch.cuda.Event", FakeCudaEvent), patch(
+        "pteval.tools.timing.push_to_device", side_effect=lambda data, dev: data
+    ):
+        result = tools.get_inference_time(
+            {"m1": m1, "m2": m2},
+            {"m1": x, "m2": x},
+            device="cuda:0",
+            fancy_print=False,
+            frequency=3,
+            skip_first=1,
+            skip_last=1,
+            offload_per_iter=False,
+        )
+
+    assert result["m1"] == pytest.approx((2.0, 0.0))
+    assert result["m2"] == pytest.approx((2.0, 0.0))
+    for model in (m1, m2):
+        cuda_calls = [call for call in model.to_calls if call.startswith("cuda")]
+        cpu_calls = [call for call in model.to_calls if call == "cpu"]
+        assert len(cuda_calls) == 1
+        assert len(cpu_calls) == 1  # restore to the original CPU device only
+
+
+def test_get_inference_time_multi_model_cuda_default_offloads_per_iteration():
+    m1, m2 = NoOpDeviceModel(), NoOpDeviceModel()
+    x = torch.randn(1, 4)
+    with patch("torch.cuda.is_available", return_value=True), patch(
+        "torch.cuda.device_count", return_value=1
+    ), patch("torch.cuda.synchronize"), patch(
+        "torch.cuda.empty_cache"
+    ), patch("torch.cuda.Event", FakeCudaEvent), patch(
+        "pteval.tools.timing.push_to_device", side_effect=lambda data, dev: data
+    ):
+        result = tools.get_inference_time(
+            {"m1": m1, "m2": m2},
+            {"m1": x, "m2": x},
+            device="cuda:0",
+            fancy_print=False,
+            frequency=3,
+            skip_first=1,
+            skip_last=1,
         )
 
     assert result["m1"] == pytest.approx((2.0, 0.0))
@@ -393,6 +478,40 @@ def test_get_inference_time_handles_oom_during_finally_restore():
     assert result["model_1"] == pytest.approx((2.0, 0.0))
     assert model.training is True
     assert model.cpu_calls >= 1
+
+
+def test_get_inference_time_percentiles_before_outlier_filter_and_sample_std():
+    model = nn.Linear(4, 2)
+    x = torch.randn(1, 4)
+    durations_ms = [
+        500.0, 8.0, 12.0, 8.0, 12.0, 8.0, 12.0, 8.0, 12.0, 8.0, 12.0, 1000.0,
+        500.0,
+    ]
+    ticks = []
+    current = 0.0
+    for duration in durations_ms:
+        ticks.append(current)
+        current += duration / 1000.0
+        ticks.append(current)
+    with patch(
+        "pteval.tools.timing.perf_counter", side_effect=ticks
+    ), patch("pteval.tools.timing.sync_device"):
+        stats = tools.get_inference_time(
+            model,
+            x,
+            device="cpu",
+            fancy_print=False,
+            frequency=13,
+            skip_first=1,
+            skip_last=1,
+            z_scores_t=2.5,
+            include_percentiles=True,
+        )["model_1"]
+    assert stats["mean"] == pytest.approx(10.0)
+    assert stats["std"] == pytest.approx((40.0 / 9.0) ** 0.5)
+    assert stats["p50"] == pytest.approx(12.0)
+    assert stats["p95"] > 500.0
+    assert stats["p99"] > stats["p95"]
 
 
 def test_get_inference_time_validation_errors():
