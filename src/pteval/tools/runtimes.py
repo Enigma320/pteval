@@ -1,33 +1,39 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 import os
 import shutil
 import tempfile
+import time
+import warnings
 import weakref
 from collections.abc import Mapping
 from importlib.util import find_spec
-from typing import Any, Dict, Iterable, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 import torch
 import torch.nn as nn
 
 from ..utils import (
+    classify_pt_error,
     export_table,
     fancy_printer,
     get_model_device,
+    holm_bonferroni,
     input_handler,
+    mann_whitney_u_test,
     model_handler,
+    model_wrapper,
     push_to_device,
     welch_t_test,
 )
-from ..utils.device import _make_amp_ctx
+from ..utils.device import _make_amp_ctx, _validate_device
 from ..utils.formatting import normalize_export_format
 from .config import auto_update_defaults, tools_cfg
 from .environment import get_environment_info
-from .scaling import _validate_device
-from .timing import ExecutionTimer, get_inference_time
+from .timing import ExecutionTimer
 
 __all__ = [
     "ONNXRuntimeWrapper",
@@ -39,6 +45,7 @@ __all__ = [
 _SUPPORTED_RUNTIMES = (
     "eager",
     "compile",
+    "torchscript",
     "amp",
     "fp16",
     "bf16",
@@ -188,6 +195,11 @@ def _torch_to_numpy_dtype(np: Any, dtype: torch.dtype) -> Any:
         torch.uint8: np.uint8,
         torch.bool: np.bool_,
     }
+    if dtype == torch.bfloat16:
+        raise TypeError(
+            "ONNX Runtime CUDA io_binding cannot bind torch.bfloat16 buffers; "
+            "use FP32 ONNX or an autocast runtime."
+        )
     if dtype not in mapping:
         raise TypeError(
             f"Unsupported input dtype for ONNX Runtime io_binding: {dtype}."
@@ -206,6 +218,7 @@ def _onnx_type_to_torch_dtype(onnx_type: str) -> torch.dtype:
         "tensor(int8)": torch.int8,
         "tensor(uint8)": torch.uint8,
         "tensor(bool)": torch.bool,
+        "tensor(bfloat16)": torch.bfloat16,
     }
     if onnx_type not in mapping:
         raise TypeError(
@@ -223,6 +236,28 @@ def _cleanup_dir(path: str) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+class _OwnedDirectory:
+    """Hold an owned temporary directory until the last reference is released."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._finalizer = weakref.finalize(self, _cleanup_dir, path)
+
+    def cleanup(self) -> None:
+        r"""Remove the directory now if it still exists.
+
+        Returns:
+            None: This method does not return a value.
+
+        Examples:
+            >>> import tempfile
+            >>> from pteval.tools.runtimes import _OwnedDirectory
+            >>> owned = _OwnedDirectory(tempfile.mkdtemp())
+            >>> owned.cleanup()
+        """
+        self._finalizer()
+
+
 class ONNXRuntimeWrapper(nn.Module):
     r"""Wrap an ONNX Runtime session as a PyTorch ``nn.Module``.
 
@@ -235,7 +270,12 @@ class ONNXRuntimeWrapper(nn.Module):
 
     On CUDA devices the wrapper uses ``io_binding`` to bind input and output
     buffers on the GPU. This avoids per-call host copies. If the model has a
-    dynamic output shape, the output falls back to a CPU binding.
+    dynamic output shape, the output falls back to a CPU binding, issues a
+    ``RuntimeWarning``, and sets :attr:`dynamic_shape_fallback` to ``True``.
+    ``io_binding`` cannot bind ``torch.bfloat16`` buffers and raises
+    ``TypeError``. Only the first ONNX output is returned; a
+    ``RuntimeWarning`` is issued at construction when the model has more than
+    one output.
 
     You can wrap an existing ``.onnx`` file, or pass a PyTorch model and a
     sample input. In the second case the model is exported to ONNX. If
@@ -278,6 +318,7 @@ class ONNXRuntimeWrapper(nn.Module):
         super().__init__()
         self._tmpdir: Optional[str] = None
         self._finalizer: Optional[weakref.finalize] = None
+        self._shared_owner: Optional[_OwnedDirectory] = None
         if isinstance(model, (str, os.PathLike)):
             if onnx_path is None:
                 onnx_path = os.fspath(model)
@@ -313,23 +354,66 @@ class ONNXRuntimeWrapper(nn.Module):
                     "Install onnxruntime-gpu to run ONNX models on CUDA."
                 )
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            device_id = (
+                self._device.index
+                if self._device.index is not None
+                else torch.cuda.current_device()
+            )
+            provider_options: Optional[List[Dict[str, Any]]] = [
+                {"device_id": device_id},
+                {},
+            ]
         else:
             providers = ["CPUExecutionProvider"]
-        self.session = ort.InferenceSession(self.onnx_path, providers=providers)
+            provider_options = None
+        session_kwargs: Dict[str, Any] = {"providers": providers}
+        if provider_options is not None:
+            session_kwargs["provider_options"] = provider_options
+        self.session = ort.InferenceSession(self.onnx_path, **session_kwargs)
         self._output_infos = list(self.session.get_outputs())
         self._input_names = [item.name for item in self.session.get_inputs()]
         self._output_names = [item.name for item in self._output_infos]
+        self.dynamic_shape_fallback = False
+        self._dynamic_shape_fallback_warned = False
+        self._io_output_cache: Optional[Dict[str, Any]] = None
+        if len(self._output_infos) > 1:
+            warnings.warn(
+                f"ONNX model has {len(self._output_infos)} outputs; "
+                "ONNXRuntimeWrapper returns only the first output "
+                f"'{self._output_names[0]}'.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def to(self, *args: Any, **kwargs: Any) -> ONNXRuntimeWrapper:
-        """Keep the ONNX Runtime session bound to its provider."""
+        """Keep the ONNX Runtime session bound to its provider.
+
+        Returns:
+            ONNXRuntimeWrapper: This wrapper.
+
+        Examples:
+            >>> wrapper = ONNXRuntimeWrapper("model.onnx", device="cpu")  # doctest: +SKIP
+            >>> wrapper.to("cuda") is wrapper  # doctest: +SKIP
+            True
+        """
         return self
 
     def close(self) -> None:
-        """Delete the managed temporary directory for an exported model."""
+        """Release this wrapper's reference to a managed temporary directory.
+
+        Returns:
+            None: This method does not return a value.
+
+        Examples:
+            >>> wrapper = ONNXRuntimeWrapper("model.onnx", device="cpu")  # doctest: +SKIP
+            >>> wrapper.close()  # doctest: +SKIP
+        """
+        self._shared_owner = None
         if self._finalizer is not None:
             self._finalizer()
             self._finalizer = None
         self._tmpdir = None
+        self._io_output_cache = None
 
     def __enter__(self) -> ONNXRuntimeWrapper:
         return self
@@ -343,12 +427,22 @@ class ONNXRuntimeWrapper(nn.Module):
     ) -> torch.Tensor:
         import numpy as np
 
-        device_id = self._device.index if self._device.index is not None else 0
+        if self._device.index is not None:
+            device_id = self._device.index
+        elif self._device.type == "cuda":
+            device_id = torch.cuda.current_device()
+        else:
+            device_id = 0
         io_binding = self.session.io_binding()
         bound_inputs = []
+        input_signature: List[Any] = []
         for name, tensor in tensors.items():
-            tensor = tensor.to(self._device).contiguous()
+            if tensor.device != self._device or not tensor.is_contiguous():
+                tensor = tensor.to(self._device).contiguous()
             bound_inputs.append(tensor)
+            input_signature.append(
+                (name, tuple(int(dim) for dim in tensor.shape), tensor.dtype, tensor.data_ptr())
+            )
             io_binding.bind_input(
                 name=name,
                 device_type="cuda",
@@ -357,17 +451,27 @@ class ONNXRuntimeWrapper(nn.Module):
                 shape=tuple(int(dim) for dim in tensor.shape),
                 buffer_ptr=tensor.data_ptr(),
             )
+        io_binding.synchronize_inputs()
         out_info = self._output_infos[0]
         out_shape = list(out_info.shape)
         static_shape = bool(out_shape) and all(
             isinstance(dim, int) and dim > 0 for dim in out_shape
         )
         if static_shape:
+            out_dtype = _onnx_type_to_torch_dtype(out_info.type)
+            shape_tuple = tuple(int(dim) for dim in out_shape)
+            # Always allocate a fresh buffer. ``torch.empty`` reuses the
+            # caching allocator, so this avoids a device-to-device copy inside
+            # the timed call while keeping prior outputs unaliased.
             out_tensor = torch.empty(
-                tuple(int(dim) for dim in out_shape),
-                dtype=_onnx_type_to_torch_dtype(out_info.type),
-                device=self._device,
+                shape_tuple, dtype=out_dtype, device=self._device
             )
+            self._io_output_cache = {
+                "signature": input_signature,
+                "shape": shape_tuple,
+                "dtype": out_dtype,
+                "device": self._device,
+            }
             io_binding.bind_output(
                 name=self._output_names[0],
                 device_type="cuda",
@@ -376,10 +480,25 @@ class ONNXRuntimeWrapper(nn.Module):
                 shape=tuple(int(dim) for dim in out_shape),
                 buffer_ptr=out_tensor.data_ptr(),
             )
+            if self._device.type == "cuda":
+                torch.cuda.synchronize(self._device)
             self.session.run_with_iobinding(io_binding)
+            io_binding.synchronize_outputs()
             return out_tensor
+        if not self._dynamic_shape_fallback_warned:
+            warnings.warn(
+                "ONNX output shape is dynamic; CUDA io_binding copies "
+                "outputs through CPU inside the timed call.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self._dynamic_shape_fallback_warned = True
+        self.dynamic_shape_fallback = True
         io_binding.bind_output(name=self._output_names[0])
+        if self._device.type == "cuda":
+            torch.cuda.synchronize(self._device)
         self.session.run_with_iobinding(io_binding)
+        io_binding.synchronize_outputs()
         outputs = io_binding.copy_outputs_to_cpu()
         return torch.from_numpy(np.asarray(outputs[0])).to(self._device)
 
@@ -391,15 +510,26 @@ class ONNXRuntimeWrapper(nn.Module):
                 keys that match ONNX input names are matched by name; other
                 structures are matched by order. When ``x`` is ``None``,
                 keyword arguments are used as a mapping input.
+            **kwargs (Any): Keyword input tensors used as a mapping when ``x``
+                is ``None``. Giving both ``x`` and keyword inputs raises
+                ``TypeError``.
 
         Returns:
-            torch.Tensor: The first ONNX output as a PyTorch tensor.
+            torch.Tensor: The first ONNX output as a PyTorch tensor. When the
+            model has more than one output, the other outputs are not
+            returned; a ``RuntimeWarning`` reports this at construction.
 
         Raises:
             TypeError: If the input type is not supported or both positional
                 and keyword inputs are given.
             ValueError: If the number of input tensors does not match the
                 ONNX model.
+
+        Examples:
+            >>> wrapper = ONNXRuntimeWrapper("model.onnx", device="cpu")  # doctest: +SKIP
+            >>> output = wrapper.forward(torch.randn(1, 4))  # doctest: +SKIP
+            >>> output.shape[0]  # doctest: +SKIP
+            1
         """
         if x is None:
             if not kwargs:
@@ -472,6 +602,12 @@ def _export_onnx(
     if onnx_opset_version is not None:
         export_kwargs["opset_version"] = int(onnx_opset_version)
     try:
+        export_parameters = inspect.signature(torch.onnx.export).parameters
+    except (TypeError, ValueError):
+        export_parameters = {}
+    if "dynamo" in export_parameters:
+        export_kwargs["dynamo"] = False
+    try:
         with torch.no_grad():
             torch.onnx.export(adapter, tuple(cpu_tensors), path, **export_kwargs)
     except Exception as exc:
@@ -538,6 +674,47 @@ def _quantize_onnx_model(src_path: str, dst_path: str) -> None:
         ) from exc
 
 
+def _build_torchscript_variant(
+    baseline: nn.Module, inputs: Any, device: torch.device
+) -> nn.Module:
+    """Create a TorchScript copy with scripting and a tracing fallback."""
+    if isinstance(inputs, Mapping):
+        raise TypeError(
+            "TorchScript variants need a tensor or a tuple of tensors as inputs."
+        )
+    sample = push_to_device(inputs, device)
+    call_args = tuple(sample) if isinstance(sample, (list, tuple)) else (sample,)
+    unwrap_wrapper = (
+        isinstance(baseline, model_wrapper) and baseline.tokenizer is None
+    )
+    target = baseline.model if unwrap_wrapper else baseline
+    scripted_model = copy.deepcopy(target).eval().to(device)
+    try:
+        scripted = torch.jit.script(scripted_model)
+        with torch.no_grad():
+            scripted(*call_args)
+        scripted.eval()
+        built: nn.Module = scripted
+    except Exception:
+        traced_model = copy.deepcopy(target).eval().to(device)
+        trace_inputs = call_args[0] if len(call_args) == 1 else call_args
+        with torch.no_grad():
+            traced = torch.jit.trace(traced_model, trace_inputs)
+        traced.eval()
+        built = traced
+    if isinstance(baseline, model_wrapper) and unwrap_wrapper:
+        built = model_wrapper(
+            built,
+            unpack_inputs=baseline.unpack_inputs,
+            call_generate_attr=baseline.call_generate_attr,
+            model_args=baseline.model_args,
+            tokenizer=baseline.tokenizer,
+            tokenizer_args=baseline.tokenizer_args,
+            unpack_positional=baseline.unpack_positional,
+        )
+    return built
+
+
 def build_runtime_variants(
     model: nn.Module,
     inputs: Any = None,
@@ -548,6 +725,7 @@ def build_runtime_variants(
     amp_dtype: Optional[torch.dtype] = None,
     onnx_dir: Optional[Union[str, os.PathLike]] = None,
     onnx_opset_version: Optional[int] = None,
+    setup_times_out: Optional[Dict[str, float]] = None,
 ) -> Dict[str, nn.Module]:
     r"""Build runtime variants of one model without mutating the caller model.
 
@@ -556,6 +734,8 @@ def build_runtime_variants(
 
     - ``'eager'``: FP32 baseline copy.
     - ``'compile'``: ``torch.compile`` copy. Needs PyTorch >= 2.0.
+    - ``'torchscript'``: TorchScript copy made with ``torch.jit.script`` and
+      a ``torch.jit.trace`` fallback. Needs a sample input.
     - ``'amp'``: copy that runs inside ``torch.autocast`` with ``amp_dtype``.
     - ``'fp16'``: autocast with ``torch.float16`` (CUDA and MPS).
     - ``'bf16'``: autocast with ``torch.bfloat16``.
@@ -573,10 +753,11 @@ def build_runtime_variants(
 
     Args:
         model (nn.Module): Model to copy and convert.
-        inputs (Any, optional): Sample input for ONNX export. Required when
-            ``runtimes`` contains ``'onnx'`` or ``'onnx_int8'``. Supports a
-            tensor, a mapping of tensors, or a list or tuple of tensors.
-            Defaults to ``None``.
+        inputs (Any, optional): Sample input for ONNX export and TorchScript.
+            Required when ``runtimes`` contains ``'torchscript'``, ``'onnx'``,
+            or ``'onnx_int8'``. ONNX accepts a tensor, a mapping of tensors,
+            or a list or tuple of tensors. TorchScript accepts a tensor or a
+            tuple of tensors. Defaults to ``None``.
         runtimes (Iterable[str], optional): Runtime names to build. Defaults
             to ``('eager', 'compile', 'amp', 'onnx')``.
         device (Union[str, torch.device], optional): Target device for the
@@ -591,20 +772,28 @@ def build_runtime_variants(
             ONNX files. Defaults to ``None``.
         onnx_opset_version (int, optional): ONNX opset version for export.
             Defaults to ``None`` (PyTorch default).
+        setup_times_out (Dict[str, float], optional): Mapping filled with the
+            wall-clock build time in milliseconds of each requested runtime.
+            The ONNX export runs once and its duration is charged to every
+            ONNX-derived runtime (``'onnx'``, ``'onnx_int8'``, and ORT-backed
+            ``'int8'``), so the reported overhead does not depend on runtime
+            order. Quantization time is charged to the runtime that triggers
+            it. Defaults to ``None`` (no timing).
 
     Returns:
-        Dict[str, nn.Module]: Runtime name to model variant.
+        Dict[str, nn.Module]: Runtime name to model variant. The return type
+        does not change when ``setup_times_out`` is given.
 
     Raises:
         ValueError: If ``runtimes`` is empty, has duplicates or unknown names,
-            if ONNX export has no ``inputs``, if ``'int8'`` is used on a
-            non-CPU device, or if the model and inputs do not match.
+            if ONNX export or TorchScript has no ``inputs``, if ``'int8'`` is
+            used on a non-CPU device, or if the model and inputs do not match.
         ImportError: If ``onnx`` or ``onnxruntime`` is needed but not
             installed.
         RuntimeError: If ``torch.compile`` or a requested backend is not
             available, or if export or quantization fails.
 
-    Example:
+    Examples:
         >>> model = nn.Linear(4, 2)
         >>> variants = build_runtime_variants(
         ...     model, torch.randn(1, 4), runtimes=("eager", "int8")
@@ -660,91 +849,135 @@ def build_runtime_variants(
         raise ValueError(
             "inputs are required to build ONNX runtime variants."
         )
+    if "torchscript" in runtime_list and inputs is None:
+        raise ValueError(
+            "inputs are required to build TorchScript runtime variants."
+        )
 
-    owned_tmpdir: Optional[str] = None
-    work_dir = os.fspath(onnx_dir) if onnx_dir is not None else None
-    if needs_onnx and work_dir is None:
-        owned_tmpdir = tempfile.mkdtemp(prefix="pteval_onnx_")
-        work_dir = owned_tmpdir
-    if work_dir is not None and needs_onnx:
-        os.makedirs(work_dir, exist_ok=True)
-
+    owned_dir: Optional[_OwnedDirectory] = None
     variants: Dict[str, nn.Module] = {}
-    onnx_fp32_path: Optional[str] = None
-    onnx_int8_path: Optional[str] = None
+    try:
+        work_dir = os.fspath(onnx_dir) if onnx_dir is not None else None
+        if needs_onnx and work_dir is None:
+            owned_dir = _OwnedDirectory(tempfile.mkdtemp(prefix="pteval_onnx_"))
+            work_dir = owned_dir.path
+        if work_dir is not None and needs_onnx:
+            os.makedirs(work_dir, exist_ok=True)
 
-    def _ensure_onnx_fp32() -> str:
-        nonlocal onnx_fp32_path
-        if onnx_fp32_path is None:
-            onnx_fp32_path = os.path.join(work_dir, "model.onnx")
-            _export_onnx(
-                baseline, base_input, onnx_fp32_path, onnx_opset_version
-            )
-        return onnx_fp32_path
+        onnx_fp32_path: Optional[str] = None
+        onnx_int8_path: Optional[str] = None
+        onnx_export_ms = 0.0
 
-    def _ensure_onnx_int8() -> str:
-        nonlocal onnx_int8_path
-        if onnx_int8_path is None:
-            onnx_int8_path = os.path.join(work_dir, "model_int8.onnx")
-            _quantize_onnx_model(_ensure_onnx_fp32(), onnx_int8_path)
-        return onnx_int8_path
-
-    def _register_cleanup(wrapper: ONNXRuntimeWrapper) -> ONNXRuntimeWrapper:
-        if owned_tmpdir is not None:
-            wrapper._finalizer = weakref.finalize(
-                wrapper, _cleanup_dir, owned_tmpdir
-            )
-        return wrapper
-
-    for runtime in runtime_list:
-        if runtime == "eager":
-            variants[runtime] = copy.deepcopy(baseline)
-        elif runtime == "compile":
-            compile_fn = _require_torch_compile()
-            try:
-                compiled = compile_fn(
-                    copy.deepcopy(baseline),
-                    mode=compile_mode,
-                    backend=compile_backend,
+        def _ensure_onnx_fp32() -> str:
+            nonlocal onnx_fp32_path, onnx_export_ms
+            if onnx_fp32_path is None:
+                onnx_fp32_path = os.path.join(work_dir, "model.onnx")
+                export_start = time.perf_counter()
+                _export_onnx(
+                    baseline, base_input, onnx_fp32_path, onnx_opset_version
                 )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"torch.compile failed for mode '{compile_mode}' and "
-                    f"backend '{compile_backend}': {exc}"
-                ) from exc
-            variants[runtime] = _KeywordAdapter(compiled).eval()
-        elif runtime in ("amp", "fp16", "bf16"):
-            if runtime == "amp":
-                resolved_dtype = amp_dtype
-            elif runtime == "fp16":
-                resolved_dtype = torch.float16
-            else:
-                resolved_dtype = torch.bfloat16
-            variants[runtime] = _AutocastWrapper(
-                copy.deepcopy(baseline), torch_dev.type, resolved_dtype
-            ).eval()
-        elif runtime == "int8":
-            if use_ort_for_int8:
+                onnx_export_ms = (
+                    time.perf_counter() - export_start
+                ) * 1000.0
+            return onnx_fp32_path
+
+        def _ensure_onnx_int8() -> str:
+            nonlocal onnx_int8_path
+            if onnx_int8_path is None:
+                onnx_int8_path = os.path.join(work_dir, "model_int8.onnx")
+                _quantize_onnx_model(_ensure_onnx_fp32(), onnx_int8_path)
+            return onnx_int8_path
+
+        def _register_cleanup(
+            wrapper: ONNXRuntimeWrapper,
+        ) -> ONNXRuntimeWrapper:
+            if owned_dir is not None:
+                wrapper._shared_owner = owned_dir
+            return wrapper
+
+        for runtime in runtime_list:
+            setup_start = time.perf_counter()
+            export_before = onnx_export_ms
+            if runtime == "eager":
+                variants[runtime] = copy.deepcopy(baseline)
+            elif runtime == "compile":
+                compile_fn = _require_torch_compile()
+                dynamo = getattr(torch, "_dynamo", None)
+                if dynamo is not None and callable(
+                    getattr(dynamo, "reset", None)
+                ):
+                    dynamo.reset()
                 try:
-                    wrapper = ONNXRuntimeWrapper(
-                        _ensure_onnx_int8(), device="cpu"
+                    compiled = compile_fn(
+                        copy.deepcopy(baseline),
+                        mode=compile_mode,
+                        backend=compile_backend,
                     )
-                except Exception:
-                    variants[runtime] = _quantize_torch_dynamic(baseline)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"torch.compile failed for mode '{compile_mode}' and "
+                        f"backend '{compile_backend}': {exc}"
+                    ) from exc
+                variants[runtime] = _KeywordAdapter(compiled).eval()
+            elif runtime == "torchscript":
+                try:
+                    variants[runtime] = _build_torchscript_variant(
+                        baseline, base_input, torch_dev
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"TorchScript scripting and tracing failed: {exc}"
+                    ) from exc
+            elif runtime in ("amp", "fp16", "bf16"):
+                if runtime == "amp":
+                    resolved_dtype = amp_dtype
+                elif runtime == "fp16":
+                    resolved_dtype = torch.float16
                 else:
-                    variants[runtime] = _register_cleanup(wrapper)
+                    resolved_dtype = torch.bfloat16
+                variants[runtime] = _AutocastWrapper(
+                    copy.deepcopy(baseline), torch_dev.type, resolved_dtype
+                ).eval()
+            elif runtime == "int8":
+                if use_ort_for_int8:
+                    try:
+                        wrapper = ONNXRuntimeWrapper(
+                            _ensure_onnx_int8(), device="cpu"
+                        )
+                    except Exception:
+                        variants[runtime] = _quantize_torch_dynamic(baseline)
+                    else:
+                        variants[runtime] = _register_cleanup(wrapper)
+                else:
+                    variants[runtime] = _quantize_torch_dynamic(baseline)
             else:
-                variants[runtime] = _quantize_torch_dynamic(baseline)
-        else:
-            if runtime == "onnx":
-                wrapper = ONNXRuntimeWrapper(
-                    _ensure_onnx_fp32(), device=str(torch_dev)
-                )
-            else:
-                wrapper = ONNXRuntimeWrapper(
-                    _ensure_onnx_int8(), device=str(torch_dev)
-                )
-            variants[runtime] = _register_cleanup(wrapper)
+                if runtime == "onnx":
+                    wrapper = ONNXRuntimeWrapper(
+                        _ensure_onnx_fp32(), device=str(torch_dev)
+                    )
+                else:
+                    wrapper = ONNXRuntimeWrapper(
+                        _ensure_onnx_int8(), device=str(torch_dev)
+                    )
+                variants[runtime] = _register_cleanup(wrapper)
+            if setup_times_out is not None:
+                own_export_ms = onnx_export_ms - export_before
+                setup_times_out[runtime] = (
+                    time.perf_counter() - setup_start
+                ) * 1000.0 - own_export_ms
+        if setup_times_out is not None and onnx_export_ms > 0.0:
+            onnx_derived = ["onnx", "onnx_int8"]
+            if use_ort_for_int8:
+                onnx_derived.append("int8")
+            for name in onnx_derived:
+                if name in setup_times_out:
+                    setup_times_out[name] = (
+                        max(0.0, setup_times_out[name]) + onnx_export_ms
+                    )
+    except BaseException:
+        if owned_dir is not None:
+            owned_dir.cleanup()
+        raise
 
     return variants
 
@@ -777,31 +1010,38 @@ def _compute_drift(
     cand = candidate.detach().to(device="cpu", dtype=torch.float64)
     ref_flat = ref.reshape(-1)
     cand_flat = cand.reshape(-1)
+    nonfinite_count = int((~torch.isfinite(cand_flat)).sum().item())
     if ref_flat.numel() == 0:
         max_abs = 0.0
         mean_abs = 0.0
         cosine = 1.0
+        rel_l2_err = 0.0
     else:
         diff = (ref_flat - cand_flat).abs()
         max_abs = diff.max().item()
         mean_abs = diff.mean().item()
         ref_norm = torch.norm(ref_flat).item()
         cand_norm = torch.norm(cand_flat).item()
-        if ref_norm == 0.0 and cand_norm == 0.0:
-            cosine = 1.0
-        elif ref_norm == 0.0 or cand_norm == 0.0:
-            cosine = 0.0
+        diff_norm = torch.norm(ref_flat - cand_flat).item()
+        if ref_norm == 0.0:
+            rel_l2_err = 0.0 if diff_norm == 0.0 else float("inf")
+            cosine = 1.0 if cand_norm == 0.0 else 0.0
         else:
-            cosine = torch.dot(ref_flat, cand_flat).item() / (
-                ref_norm * cand_norm
+            rel_l2_err = diff_norm / ref_norm
+            cosine = (
+                0.0
+                if cand_norm == 0.0
+                else torch.dot(ref_flat, cand_flat).item() / (ref_norm * cand_norm)
             )
             cosine = max(-1.0, min(1.0, cosine))
     result = {
         "max_abs_err": float(max_abs),
         "mean_abs_err": float(mean_abs),
         "cosine_sim": float(cosine),
+        "rel_l2_err": float(rel_l2_err),
+        "nonfinite_count": nonfinite_count,
     }
-    if ref.ndim >= 2 and ref_flat.numel() > 0:
+    if ref.ndim >= 2 and ref.shape[-1] >= 2 and ref_flat.numel() > 0:
         top1_match = (
             (ref.argmax(dim=-1) == cand.argmax(dim=-1))
             .to(torch.float64)
@@ -833,20 +1073,27 @@ def get_output_drift(
         inputs (Any): Input for the reference and the candidates. The same
             structure is used for every model. If it is a mapping whose keys
             are all candidate names, each model receives its own value.
+            Hugging Face style mappings, for example with ``input_ids``, are
+            unpacked through :func:`pteval.utils.input_handler`, which wraps
+            compatible models.
         device (Union[str, torch.device], optional): Device for the forward
             passes. Defaults to ``'cpu'``.
 
     Returns:
         Dict[str, Dict[str, float]]: Candidate name to ``max_abs_err``,
-        ``mean_abs_err``, ``cosine_sim``, and, for outputs with two or more
-        dimensions, ``top1_match`` (fraction of matching ``argmax`` labels).
+        ``mean_abs_err``, ``cosine_sim``, ``rel_l2_err`` (normalized L2
+        error), ``nonfinite_count`` (NaN/Inf elements in the candidate
+        output), and, for outputs with ``ndim >= 2`` and ``shape[-1] >= 2``,
+        ``top1_match`` (fraction of matching ``argmax`` labels). Single-logit
+        outputs with ``shape[-1] == 1`` omit ``top1_match`` because ``argmax``
+        is always zero.
 
     Raises:
         TypeError: If an output has no extractable tensor.
         ValueError: If a candidate output shape differs from the reference.
         RuntimeError: If the selected device is not available.
 
-    Example:
+    Examples:
         >>> ref = nn.Linear(4, 2)
         >>> drift = get_output_drift(
         ...     ref, {"copy": nn.Linear(4, 2)}, torch.randn(1, 4)
@@ -859,17 +1106,62 @@ def get_output_drift(
     if not cand_map:
         raise ValueError("No valid candidate models to compare.")
 
-    if (
+    per_model_inputs = (
         isinstance(inputs, Mapping)
         and inputs
         and all(key in cand_map for key in inputs)
-    ):
-        shared_input = False
+    )
+    reference_input = inputs
+    candidate_inputs: Optional[Dict[str, Any]] = None
+    all_models: Dict[str, nn.Module] = {
+        "__reference__": reference,
+        **cand_map,
+    }
+    if per_model_inputs:
         first_name = next(iter(cand_map))
         reference_input = inputs.get("eager", inputs[first_name])
-    else:
-        shared_input = True
-        reference_input = inputs
+        candidate_inputs = {name: inputs[name] for name in cand_map}
+    if isinstance(inputs, Mapping):
+        shared_mapping = not per_model_inputs
+        hf_keys = {
+            "input_ids",
+            "attention_mask",
+            "token_type_ids",
+            "position_ids",
+            "inputs_embeds",
+            "pixel_values",
+            "input_features",
+        }
+        unpacking_wrapper = any(
+            isinstance(model_obj, model_wrapper)
+            and (
+                bool(getattr(model_obj, "unpack_inputs", False))
+                or bool(getattr(model_obj, "unpack_positional", False))
+            )
+            for model_obj in all_models.values()
+        )
+        if (
+            not shared_mapping
+            or any(key in hf_keys for key in inputs.keys())
+            or not isinstance(inputs, dict)
+            or unpacking_wrapper
+        ):
+            if shared_mapping:
+                normalized_inputs = input_handler(
+                    all_models, inputs, auto_unpacking=True
+                )
+            else:
+                normalized_inputs = input_handler(
+                    all_models,
+                    {"__reference__": reference_input, **candidate_inputs},
+                    auto_unpacking=True,
+                )
+            reference = all_models["__reference__"]
+            cand_map = {name: all_models[name] for name in cand_map}
+            reference_input = normalized_inputs["__reference__"]
+            candidate_inputs = {
+                name: normalized_inputs[name] for name in cand_map
+            }
 
     records = []
     for model_obj in [reference, *cand_map.values()]:
@@ -887,7 +1179,8 @@ def get_output_drift(
         drift: Dict[str, Dict[str, float]] = {}
         for name, candidate in cand_map.items():
             cand_inp = push_to_device(
-                inputs if shared_input else inputs[name], torch_dev
+                inputs if candidate_inputs is None else candidate_inputs[name],
+                torch_dev,
             )
             with torch.no_grad():
                 cand_tensor = (
@@ -901,8 +1194,18 @@ def get_output_drift(
             if orig_device is not None:
                 try:
                     model_obj.to(orig_device)
-                except RuntimeError:
-                    model_obj.cpu()
+                except RuntimeError as restore_err:
+                    if classify_pt_error(restore_err) == "OutOfMem":
+                        warnings.warn(
+                            "Could not restore a model after output drift "
+                            f"comparison to {orig_device} due to CUDA OOM; "
+                            "left on CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        model_obj.cpu()
+                    else:
+                        raise
             model_obj.train(prev_training)
         if torch_dev.type == "cuda":
             torch.cuda.empty_cache()
@@ -938,19 +1241,49 @@ def compare_runtimes(
     export_format: Optional[str] = None,
     export_path: Optional[str] = None,
     fancy_print: bool = tools_cfg.fancy_print,
+    adaptive: bool = False,
+    tol: float = 0.01,
+    min_runs: int = 15,
+    max_runs: int = 500,
+    warmup_window: int = 5,
+    min_warmup: int = 5,
+    max_warmup: int = 50,
+    booktabs: bool = False,
     **kwargs: Any,
 ) -> Dict[str, Dict[str, Any]]:
     r"""Benchmark and compare PyTorch runtime variants of one model.
 
     This function builds runtime variants with :func:`build_runtime_variants`
     and times them with :func:`evaluate_models`. All variants share the same
-    inputs, warmup, cooldown, and outlier settings. For the ``'compile'``
-    variant, the first forward pass is timed before the steady-state loop to
-    estimate ``compile_overhead_ms = max(0, cold_run_ms - steady_mean_ms)``.
-    Output drift against the ``'eager'`` FP32 variant is measured with
-    :func:`get_output_drift`. ``speedup`` is ``eager / variant`` for the p50
-    latency when ``include_percentiles=True``, or for the mean latency
-    otherwise. Speedup above 1.0 means the variant is faster.
+    inputs, warmup, cooldown, and outlier settings. One-time setup is timed
+    per runtime and reported as ``compile_overhead_ms``:
+
+    - ``'compile'``: ``torch.compile`` build time plus the first cold forward
+      pass, minus the steady-state latency.
+    - ``'torchscript'``: scripting or tracing build time.
+    - ``'onnx'``: ONNX export and session creation plus the first cold forward
+      pass, minus the steady-state latency.
+    - ``'onnx_int8'``: ONNX export, dynamic quantization, and session creation
+      plus the first cold forward pass, minus the steady-state latency.
+    - ``'int8'``: quantization build time.
+
+    ``compile_overhead_ms`` is ``None`` for runtimes whose setup is not timed,
+    when the cold run failed, or when a cold run for ``'compile'``, ``'onnx'``,
+    or ``'onnx_int8'`` hits CUDA OOM under ``ignore_oom=True``. In the OOM
+    case a ``RuntimeWarning`` is issued and ``compile_overhead_ms[name]``
+    stays ``None``. ``breakeven_runs`` divides that overhead by the latency
+    gap to ``'eager'``. Both terms use the same location estimator: the p50
+    latency when ``include_percentiles=True``, or the mean latency otherwise.
+    ``speedup`` is ``eager / variant`` for that same estimator. Speedup above
+    1.0 means the variant is faster.
+
+    When ``compute_significance=True``, each non-baseline runtime is compared
+    with ``'eager'`` using Welch's t-test and the Mann-Whitney U test. Besides
+    the unadjusted ``p_value``/``significant`` and
+    ``p_value_mann_whitney``/``significant_mann_whitney`` keys, the result
+    includes ``p_value_adj``, ``significant_adj``,
+    ``p_value_mann_whitney_adj``, and ``significant_mann_whitney_adj`` with a
+    Holm-Bonferroni correction across the compared non-baseline runtimes.
 
     The ``device`` sets the inference target. The ``'int8'`` variant is CPU
     only; ``'onnx_int8'`` works with ONNX Runtime on CPU and CUDA.
@@ -961,8 +1294,8 @@ def compare_runtimes(
             :func:`evaluate_models`.
         runtimes (Iterable[str], optional): Runtime names. Must include
             ``'eager'`` as the baseline. Supported names: ``'eager'``,
-            ``'compile'``, ``'amp'``, ``'fp16'``, ``'bf16'``, ``'int8'``,
-            ``'onnx'``, and ``'onnx_int8'``. Defaults to
+            ``'compile'``, ``'torchscript'``, ``'amp'``, ``'fp16'``,
+            ``'bf16'``, ``'int8'``, ``'onnx'``, and ``'onnx_int8'``. Defaults to
             ``('eager', 'compile', 'amp', 'onnx')``.
         device (Union[str, torch.device], optional): Device for inference.
             Defaults to ``'cpu'``.
@@ -993,12 +1326,20 @@ def compare_runtimes(
         include_environment (bool, optional): If ``True``, add the
             :func:`pteval.tools.get_environment_info` dictionary under the
             ``"environment"`` key of the result. Defaults to ``False``.
-        compute_significance (bool, optional): If ``True``, also collect raw
-            latency runs and run a Welch t-test of each runtime against
-            ``'eager'``. Adds ``p_value`` and ``significant`` dictionaries to
-            the result. Defaults to ``False``.
-        alpha (float, optional): Significance level for the Welch t-tests
-            when ``compute_significance=True``. Defaults to ``0.05``.
+        compute_significance (bool, optional): If ``True``, also capture raw
+            latency runs from the same timing pass and run a Welch t-test and
+            a Mann-Whitney U test of each runtime against ``'eager'``. Adds
+            ``p_value``/``significant`` (Welch, tests means) and
+            ``p_value_mann_whitney``/``significant_mann_whitney`` (tests the
+            distribution, matching median speedup) dictionaries, plus
+            ``p_value_adj``, ``significant_adj``,
+            ``p_value_mann_whitney_adj``, and
+            ``significant_mann_whitney_adj`` with a Holm-Bonferroni correction
+            across the compared non-baseline runtimes, matching
+            :func:`compare_models`. Defaults to ``False``.
+        alpha (float, optional): Significance level for the Welch and
+            Mann-Whitney U tests when ``compute_significance=True``. Defaults to
+            ``0.05``.
         include_latex_comments (bool, optional): If ``True`` and
             ``export_format='latex'``, add environment metadata comments.
             Defaults to ``False``.
@@ -1009,19 +1350,47 @@ def compare_runtimes(
             Defaults to ``None``.
         fancy_print (bool, optional): If ``True``, print the table. Defaults
             to ``tools_cfg.fancy_print``.
+        adaptive (bool, optional): If ``True``, use adaptive online warmup
+            detection and bootstrap early stopping for latency timing.
+            Defaults to ``False``.
+        tol (float, optional): Target relative bootstrap CI half-width when
+            ``adaptive=True``. Defaults to ``0.01``.
+        min_runs (int, optional): Minimum steady-state runs for adaptive
+            timing. Defaults to ``15``.
+        max_runs (int, optional): Maximum steady-state runs for adaptive
+            timing. Defaults to ``500``.
+        warmup_window (int, optional): Adaptive warmup stationarity window.
+            Defaults to ``5``.
+        min_warmup (int, optional): Minimum adaptive warmup runs. Defaults to
+            ``5``.
+        max_warmup (int, optional): Maximum adaptive warmup runs. Defaults to
+            ``50``.
+        booktabs (bool, optional): If ``True`` and exporting LaTeX, use
+            booktabs rules. Defaults to ``False``.
         **kwargs (Any): Extra options filled by ``@auto_update_defaults``.
 
     Returns:
         Dict[str, Dict[str, Any]]: Metric name to a mapping of runtime name
         to value. Includes latency statistics, ``size``, optional throughput,
-        ``compile_overhead_ms``, ``breakeven_runs`` (the minimum number of
-        steady-state runs that repays compile overhead, when compiled latency
-        is lower than eager latency), ``speedup``, ``max_abs_err``,
-        ``mean_abs_err``, ``cosine_sim``, and ``top1_match`` when the output
-        has two or more dimensions. ``p_value`` and ``significant`` compare
-        each runtime against ``'eager'`` with a Welch t-test (``None`` when
+        ``compile_overhead_ms`` (one-time setup in milliseconds, or ``None``
+        for runtimes whose setup is not timed), ``breakeven_runs`` (the
+        minimum number of steady-state runs that repays the setup overhead,
+        when the variant latency is lower than eager latency), ``speedup``,
+        ``max_abs_err``, ``mean_abs_err``, ``rel_l2_err``,
+        ``nonfinite_count``, ``cosine_sim``, and ``top1_match`` when the
+        output has two or more dimensions. ``<latency_metric>_std`` holds the
+        sample standard deviation of the latency metric (``inf_cpu_std`` or
+        ``inf_gpu_std``). ``n_total`` and ``n_retained`` record post-warmup and
+        outlier-filtered sample counts per runtime. ``p_value`` and
+        ``significant`` compare each runtime against ``'eager'`` with a Welch
+        t-test, and ``p_value_mann_whitney`` and ``significant_mann_whitney``
+        use a Mann-Whitney U test. ``p_value_adj``, ``significant_adj``,
+        ``p_value_mann_whitney_adj``, and ``significant_mann_whitney_adj``
+        hold the Holm-Bonferroni adjusted values (all are ``None`` when
         ``compute_significance=False`` or a runtime failed). When
-        ``include_environment=True``, adds the ``environment`` key.
+        ``include_environment=True``, adds the ``environment`` key. When
+        ``adaptive=True``, adds the ``adaptive`` key with per-runtime adaptive
+        timing metadata.
 
     Raises:
         ValueError: If ``runtimes`` does not include ``'eager'``, if timing or
@@ -1029,7 +1398,7 @@ def compare_runtimes(
         ImportError: If a needed ONNX package is not installed.
         RuntimeError: If a device or runtime backend is not available.
 
-    Example:
+    Examples:
         >>> model = nn.Linear(4, 2)
         >>> out = compare_runtimes(
         ...     model, torch.randn(1, 4), runtimes=("eager", "amp"),
@@ -1069,12 +1438,22 @@ def compare_runtimes(
         if export_format is not None
         else None
     )
+    if export_fmt is not None and export_path is None and not fancy_print:
+        warnings.warn(
+            "export_format is set but export_path is None and fancy_print "
+            "is False, so the exported table is discarded. Provide "
+            "export_path or call export_table() directly.",
+            UserWarning,
+            stacklevel=2,
+        )
     needs_onnx = any(name in runtime_list for name in ("onnx", "onnx_int8"))
     owned_tmpdir = (
         tempfile.TemporaryDirectory(prefix="pteval_onnx_") if needs_onnx else None
     )
+    variants: Dict[str, Any] = {}
     try:
         work_dir = owned_tmpdir.name if owned_tmpdir is not None else None
+        setup_ms: Dict[str, float] = {}
         variants = build_runtime_variants(
             base_model,
             base_input,
@@ -1085,30 +1464,67 @@ def compare_runtimes(
             amp_dtype=amp_dtype,
             onnx_dir=work_dir,
             onnx_opset_version=onnx_opset_version,
+            setup_times_out=setup_ms,
         )
 
         compile_overhead: Dict[str, Any] = {
-            name: 0.0 for name in runtime_list
+            name: None for name in runtime_list
         }
-        cold_run_ms: Optional[float] = None
-        if "compile" in variants:
-            compiled = variants["compile"]
-            compiled.to(torch_dev)
-            compiled.eval()
+        cold_run_ms: Dict[str, float] = {}
+        cold_runtimes = [
+            name
+            for name in ("compile", "onnx", "onnx_int8")
+            if name in variants
+        ]
+        if cold_runtimes:
             sample_input = push_to_device(base_input, torch_dev)
+            ignore_oom = kwargs.get("ignore_oom", tools_cfg.ignore_oom)
             try:
-                elapsed_s, _ = ExecutionTimer.measure_function(
-                    compiled,
-                    sample_input,
-                    cuda_sync=(torch_dev.type == "cuda"),
-                    device=torch_dev,
-                    no_grad=True,
-                )
+                for name in cold_runtimes:
+                    variant = variants[name]
+                    variant.to(torch_dev)
+                    variant.eval()
+                    try:
+                        elapsed_s, _ = ExecutionTimer.measure_function(
+                            variant,
+                            sample_input,
+                            cuda_sync=(torch_dev.type == "cuda"),
+                            device=torch_dev,
+                            inference_mode=True,
+                        )
+                    except RuntimeError as exc:
+                        if classify_pt_error(exc) == "OutOfMem":
+                            if not ignore_oom:
+                                raise
+                            variant.cpu()
+                            torch.cuda.empty_cache()
+                            warnings.warn(
+                                f"The '{name}' runtime hit CUDA OOM during "
+                                "the cold run; its setup overhead is set to "
+                                "None.",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                        else:
+                            raise
+                    else:
+                        cold_run_ms[name] = elapsed_s * 1000.0
             finally:
                 del sample_input
-            cold_run_ms = elapsed_s * 1000.0
+                if torch_dev.type != "cpu":
+                    for name in cold_runtimes:
+                        variant = variants[name]
+                        if not isinstance(variant, ONNXRuntimeWrapper):
+                            variant.cpu()
+                if torch_dev.type == "cuda":
+                    torch.cuda.empty_cache()
 
         runtime_inputs = {name: base_input for name in runtime_list}
+        raw_runs: Dict[str, Any] = {}
+        sample_counts: Dict[str, Any] = {}
+        adaptive_meta: Optional[Dict[str, Dict[str, Any]]] = (
+            {} if adaptive else None
+        )
         raw = evaluate_models(
             variants,
             inputs=runtime_inputs,
@@ -1124,6 +1540,16 @@ def compare_runtimes(
             inputs_auto_unpacking=auto_unpacking,
             offload_per_iter=False,
             return_raw=True,
+            latency_runs_out=raw_runs if compute_significance else None,
+            latency_counts_out=sample_counts,
+            adaptive_inference=adaptive,
+            adaptive_tol=tol,
+            adaptive_min_runs=min_runs,
+            adaptive_max_runs=max_runs,
+            adaptive_warmup_window=warmup_window,
+            adaptive_min_warmup=min_warmup,
+            adaptive_max_warmup=max_warmup,
+            adaptive_meta_out=adaptive_meta,
             fancy_print=False,
         )
 
@@ -1165,57 +1591,153 @@ def compare_runtimes(
             else:
                 latency_mean[name] = item
         result[latency_metric] = latency_mean
+        latency_std: Dict[str, Any] = {}
+        for name in runtime_list:
+            item = latency_values.get(name)
+            if isinstance(item, dict):
+                value = item.get("std")
+                latency_std[name] = (
+                    float(value)
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    else None
+                )
+            elif isinstance(item, tuple) and len(item) == 2:
+                value = item[1]
+                latency_std[name] = (
+                    float(value)
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    else None
+                )
+            else:
+                latency_std[name] = None
+        result[latency_metric + "_std"] = latency_std
         for key, values in raw.items():
             if key == latency_metric:
                 continue
             if isinstance(values, Mapping):
                 result[key] = dict(values)
 
-        if "compile" in variants:
-            steady_mean = result[latency_metric].get("compile")
-            if (
-                cold_run_ms is not None
-                and isinstance(steady_mean, (int, float))
-                and not isinstance(steady_mean, bool)
-            ):
-                compile_overhead["compile"] = max(
-                    0.0, cold_run_ms - float(steady_mean)
-                )
+        n_total: Dict[str, Any] = {}
+        n_retained: Dict[str, Any] = {}
+        for name in runtime_list:
+            counts = sample_counts.get(name)
+            if isinstance(counts, Mapping):
+                n_total[name] = counts.get("n_total")
+                n_retained[name] = counts.get("n_retained")
             else:
-                compile_overhead["compile"] = None
-        result["compile_overhead_ms"] = compile_overhead
+                n_total[name] = None
+                n_retained[name] = None
+        result["n_total"] = n_total
+        result["n_retained"] = n_retained
 
+        setup_runtimes = {
+            "compile",
+            "torchscript",
+            "int8",
+            "onnx",
+            "onnx_int8",
+        }
+        eager_stat = _stat_for("eager")
         breakeven_runs: Dict[str, Any] = {
             name: None for name in runtime_list
         }
-        if "compile" in variants:
-            overhead = compile_overhead.get("compile")
-            eager_stat = _stat_for("eager")
-            compile_stat = _stat_for("compile")
-            if (
-                isinstance(overhead, (int, float))
-                and not isinstance(overhead, bool)
-                and eager_stat is not None
-                and compile_stat is not None
-                and eager_stat > compile_stat
+        for name in runtime_list:
+            if name not in setup_runtimes:
+                continue
+            build_ms = setup_ms.get(name)
+            if not isinstance(build_ms, (int, float)) or isinstance(
+                build_ms, bool
             ):
-                breakeven_runs["compile"] = int(
-                    math.ceil(overhead / (eager_stat - compile_stat))
+                continue
+            variant_stat = _stat_for(name)
+            if name in cold_runtimes:
+                if name not in cold_run_ms or variant_stat is None:
+                    continue
+                overhead = float(build_ms) + cold_run_ms[name] - variant_stat
+            else:
+                overhead = float(build_ms)
+            compile_overhead[name] = max(0.0, overhead)
+            if (
+                eager_stat is not None
+                and variant_stat is not None
+                and eager_stat > variant_stat
+            ):
+                breakeven_runs[name] = int(
+                    math.ceil(
+                        compile_overhead[name] / (eager_stat - variant_stat)
+                    )
                 )
+        result["compile_overhead_ms"] = compile_overhead
         result["breakeven_runs"] = breakeven_runs
 
-        drift = get_output_drift(
-            variants["eager"], variants, base_input, device=torch_dev
-        )
+        failed_runtimes = {
+            name
+            for name in runtime_list
+            if isinstance(latency_values.get(name), str)
+        }
+        drift: Dict[str, Dict[str, Any]] = {}
+        drift_candidates = {
+            name: variants[name]
+            for name in runtime_list
+            if name not in failed_runtimes
+        }
+        if "eager" not in failed_runtimes:
+            try:
+                drift = get_output_drift(
+                    variants["eager"],
+                    drift_candidates,
+                    base_input,
+                    device=torch_dev,
+                )
+            except Exception:
+                drift = {}
+                for name, candidate in drift_candidates.items():
+                    if name == "eager":
+                        continue
+                    try:
+                        drift.update(
+                            get_output_drift(
+                                variants["eager"],
+                                {name: candidate},
+                                base_input,
+                                device=torch_dev,
+                            )
+                        )
+                    except Exception:
+                        drift[name] = {}
+                if "eager" in drift_candidates and "eager" not in drift:
+                    try:
+                        drift.update(
+                            get_output_drift(
+                                variants["eager"],
+                                {"eager": variants["eager"]},
+                                base_input,
+                                device=torch_dev,
+                            )
+                        )
+                    except Exception:
+                        drift["eager"] = {}
+        drift_keys = set()
+        for entry in drift.values():
+            if isinstance(entry, Mapping):
+                drift_keys.update(entry.keys())
         for drift_key in (
             "max_abs_err",
             "mean_abs_err",
             "cosine_sim",
+            "rel_l2_err",
+            "nonfinite_count",
             "top1_match",
         ):
-            if any(drift_key in drift[name] for name in drift):
+            if drift_key in drift_keys:
                 result[drift_key] = {
-                    name: drift.get(name, {}).get(drift_key)
+                    name: (
+                        drift[name].get(drift_key)
+                        if isinstance(drift.get(name), Mapping)
+                        else None
+                    )
                     for name in runtime_list
                 }
 
@@ -1237,26 +1759,28 @@ def compare_runtimes(
 
         p_values: Dict[str, Any] = {name: None for name in runtime_list}
         significant: Dict[str, Any] = {name: None for name in runtime_list}
+        p_values_mw: Dict[str, Any] = {name: None for name in runtime_list}
+        significant_mw: Dict[str, Any] = {
+            name: None for name in runtime_list
+        }
+        p_values_adj: Dict[str, Any] = {name: None for name in runtime_list}
+        significant_adj: Dict[str, Any] = {
+            name: None for name in runtime_list
+        }
+        p_values_mw_adj: Dict[str, Any] = {
+            name: None for name in runtime_list
+        }
+        significant_mw_adj: Dict[str, Any] = {
+            name: None for name in runtime_list
+        }
         if compute_significance:
-            raw_runs = get_inference_time(
-                variants,
-                runtime_inputs,
-                device=device_str,
-                fancy_print=False,
-                frequency=frequency,
-                skip_first=skip_first,
-                skip_last=skip_last,
-                z_scores_t=float("inf"),
-                return_raw_nums=True,
-                offload_per_iter=False,
-                handle_args=False,
-                auto_unpacking=False,
-            )
             eager_runs = raw_runs.get("eager")
             for name in runtime_list:
                 if name == "eager":
                     p_values[name] = 1.0
                     significant[name] = False
+                    p_values_mw[name] = 1.0
+                    significant_mw[name] = False
                     continue
                 runs = raw_runs.get(name)
                 if (
@@ -1268,11 +1792,53 @@ def compare_runtimes(
                     try:
                         test = welch_t_test(eager_runs, runs, alpha=alpha)
                     except ValueError:
-                        continue
-                    p_values[name] = float(test["p_value"])
-                    significant[name] = bool(test["significant"])
+                        pass
+                    else:
+                        p_values[name] = float(test["p_value"])
+                        significant[name] = bool(test["significant"])
+                    try:
+                        mw_test = mann_whitney_u_test(
+                            eager_runs, runs, alpha=alpha
+                        )
+                    except ValueError:
+                        pass
+                    else:
+                        p_values_mw[name] = float(mw_test["p_value"])
+                        significant_mw[name] = bool(mw_test["significant"])
+            p_values_adj["eager"] = 1.0
+            significant_adj["eager"] = False
+            p_values_mw_adj["eager"] = 1.0
+            significant_mw_adj["eager"] = False
+            compared = [
+                name
+                for name in runtime_list
+                if name != "eager" and p_values[name] is not None
+            ]
+            adjusted = holm_bonferroni(
+                [p_values[name] for name in compared]
+            )
+            for name, p_adj in zip(compared, adjusted):
+                p_values_adj[name] = float(p_adj)
+                significant_adj[name] = bool(p_adj < alpha)
+            compared_mw = [
+                name
+                for name in runtime_list
+                if name != "eager" and p_values_mw[name] is not None
+            ]
+            adjusted_mw = holm_bonferroni(
+                [p_values_mw[name] for name in compared_mw]
+            )
+            for name, p_adj in zip(compared_mw, adjusted_mw):
+                p_values_mw_adj[name] = float(p_adj)
+                significant_mw_adj[name] = bool(p_adj < alpha)
         result["p_value"] = p_values
         result["significant"] = significant
+        result["p_value_adj"] = p_values_adj
+        result["significant_adj"] = significant_adj
+        result["p_value_mann_whitney"] = p_values_mw
+        result["significant_mann_whitney"] = significant_mw
+        result["p_value_mann_whitney_adj"] = p_values_mw_adj
+        result["significant_mann_whitney_adj"] = significant_mw_adj
 
         def _build_environment() -> Dict[str, Any]:
             return get_environment_info(
@@ -1281,15 +1847,17 @@ def compare_runtimes(
                     name in runtime_list for name in ("amp", "fp16", "bf16")
                 ),
                 amp_dtype=amp_dtype,
-                frequency=frequency,
-                skip_first=skip_first,
-                skip_last=skip_last,
+                frequency=None if adaptive else frequency,
+                skip_first=None if adaptive else skip_first,
+                skip_last=None if adaptive else skip_last,
             )
 
         environment: Optional[Dict[str, Any]] = None
         if include_environment:
             environment = _build_environment()
             result["environment"] = environment
+        if adaptive and adaptive_meta is not None:
+            result["adaptive"] = adaptive_meta
 
         if fancy_print:
             printable: Dict[str, str] = {}
@@ -1322,7 +1890,7 @@ def compare_runtimes(
             export_result = {
                 key: value
                 for key, value in result.items()
-                if key != "environment"
+                if key not in ("environment", "adaptive")
             }
             export_headers: Dict[str, str] = {}
             for key in export_result:
@@ -1333,7 +1901,12 @@ def compare_runtimes(
                     if suffix == "_tail_ratio":
                         export_headers[key] = key + " (p99/p50)"
                     elif suffix in (
-                        "_p50", "_p95", "_p99", "_ci95_low", "_ci95_high"
+                        "_std",
+                        "_p50",
+                        "_p95",
+                        "_p99",
+                        "_ci95_low",
+                        "_ci95_high",
                     ):
                         export_headers[key] = key + " (ms)"
                 elif key == "size":
@@ -1348,6 +1921,18 @@ def compare_runtimes(
                     export_headers[key] = "p_value (vs eager)"
                 elif key == "significant":
                     export_headers[key] = "significant (vs eager)"
+                elif key == "p_value_adj":
+                    export_headers[key] = "p_value_adj (vs eager)"
+                elif key == "significant_adj":
+                    export_headers[key] = "significant_adj (vs eager)"
+                elif key == "p_value_mann_whitney":
+                    export_headers[key] = "p_value_mann_whitney (vs eager)"
+                elif key == "significant_mann_whitney":
+                    export_headers[key] = "significant_mann_whitney (vs eager)"
+                elif key == "p_value_mann_whitney_adj":
+                    export_headers[key] = "p_value_mann_whitney_adj (vs eager)"
+                elif key == "significant_mann_whitney_adj":
+                    export_headers[key] = "significant_mann_whitney_adj (vs eager)"
                 elif key in (
                     "throughput", "throughput_cpu", "throughput_gpu"
                 ) or key.startswith("throughput_gpu["):
@@ -1359,6 +1944,7 @@ def compare_runtimes(
                 export_path,
                 headers=export_headers or None,
                 metadata=metadata,
+                booktabs=booktabs,
             )
             if export_path is None and fancy_print:
                 print()
@@ -1366,5 +1952,9 @@ def compare_runtimes(
 
         return result
     finally:
+        for variant in variants.values():
+            if isinstance(variant, ONNXRuntimeWrapper):
+                variant.close()
+        variants.clear()
         if owned_tmpdir is not None:
             owned_tmpdir.cleanup()

@@ -12,6 +12,20 @@
 
 *Fair, reproducible, one-call benchmarking for PyTorch models—from legacy research environments to modern hardware.*
 
+## What's new in 1.3.0
+
+- Adaptive statistical benchmarking: warmup detection, bootstrap CI stopping,
+  and `calibrate_inf_param` for fixed schedules.
+- Stronger statistics: BCa bootstrap intervals, Mann-Whitney and Welch tests,
+  effect sizes, and Holm-Bonferroni adjusted p-values.
+- Release-hardening fixes: correct BCa acceleration sign, one compiled graph
+  for cold and timed runs, safe ONNX CUDA output buffers, and accurate
+  batch-size probing after OOM.
+- New single-machine paper benchmark suite under `benchmarks/`.
+
+See [CHANGELOG.md](CHANGELOG.md) and the
+[1.3.0 release notes](https://github.com/Enigma320/pteval/releases/tag/v1.3.0).
+
 ## Introduction
 
 **pteval** is a unified benchmarking and evaluation toolkit designed to measure **Parameters**, **FLOPs** (Floating-Point Operations), **MACs** (Multiply-Accumulate Operations), **storage size**, **resident & peak GPU memory**, **inference latency**, and **throughput** across virtually any PyTorch architecture—including MLPs, CNNs, RNNs, **Transformers (BERT, GPT, LLaMA, and Hugging Face models)**, multi-input networks, and **custom `nn.Module` implementations**.
@@ -20,6 +34,7 @@
 
 - **One-call comparison (`evaluate_models`):** Benchmark one or many models across all metrics in a single auto-scaled table.
 - **Fair, low-variance latency:** Interleaved execution, warm-up/tail skipping, z-score outlier removal, hardware-synced timing, AMP, and percentiles (`p50`, `p95`, `p99`).
+- **Adaptive statistical benchmarking:** `get_inference_time(adaptive=True)` and `evaluate_models(adaptive_inference=True)` detect warmup stability and stop steady-state timing when the bootstrap confidence interval is narrow enough. `calibrate_inf_param` converts an adaptive run into fixed `skip_first` and `frequency` settings. The `bootstrap_ci` and `is_warmup_stable` helpers are also exported from `pteval.utils`.
 - **Throughput (`get_throughput`, `include_throughput`):** Samples per second with automatic per-model batch-size inference.
 - **Parameters & storage size:** Learnable or full counts (`trainable_only`), per-layer breakdown (`get_count_par_details`), and exact byte size (`include_buffers`).
 - **Clean FLOPs & MACs:** Single-pass estimation via optional `calflops` or `thop` with automatic hook and buffer cleanup.
@@ -29,8 +44,8 @@
 - **Paper-ready exports:** Export tables directly to LaTeX, Markdown, CSV, and JSON with units preserved in headers.
 - **Reproducibility metadata (`get_environment_info`):** Capture Python, PyTorch, CUDA, cuDNN, GPU, CPU, thread, TF32/cuDNN flags, AMP dtype, and warmup/run counts. JSON exports embed this block, and LaTeX exports can add it as comments.
 - **Derived efficiency metrics:** `effective_gflops` (GFLOP/s), `throughput_per_gb_vram` (samples/s/GB), and tail ratio (`p99 / p50`) are computed from measured values at no extra runtime cost.
-- **Statistical comparison (`compare_models`):** 95% confidence intervals on latency, pairwise Welch t-tests with Holm-Bonferroni adjusted p-values, effect sizes (Cohen's `d`, Hedges' `g`), and relative speedup percent show whether model A is statistically and practically faster than model B.
-- **Runtime comparison (`compare_runtimes`, `build_runtime_variants`):** Compare eager PyTorch against `torch.compile`, AMP, FP16, BF16, INT8, ONNX Runtime, and INT8 ONNX in one table. Reports latency percentiles, speedup, compile overhead, break-even runs, optional significance tests, environment metadata, and output drift (`max_abs_err`, `mean_abs_err`, `cosine_sim`, `top1_match`).
+- **Statistical comparison (`compare_models`):** 95% confidence intervals on latency, pairwise Welch t-tests and Mann-Whitney U tests with Holm-Bonferroni adjusted p-values, effect sizes (Cohen's `d`, Hedges' `g`), and relative speedup percent show whether model A is statistically and practically faster than model B.
+- **Runtime comparison (`compare_runtimes`, `build_runtime_variants`):** Compare eager PyTorch against `torch.compile`, TorchScript, AMP, FP16, BF16, INT8, ONNX Runtime, and INT8 ONNX in one table. Reports latency percentiles, speedup, compile overhead, break-even runs, optional significance tests, environment metadata, and output drift (`max_abs_err`, `mean_abs_err`, `cosine_sim`, `top1_match`).
 - **Batch-size scaling (`get_max_batch_size`, `sweep_batch_sizes`):** Binary search for the largest OOM-free batch size, or sweep `[1, 2, 4, 8, ...]` for latency-throughput Pareto curves.
 - **Broad hardware & legacy support:** Runs on CPU, CUDA, Apple MPS, and Intel XPU with **Python >= 3.8** and **PyTorch >= 1.6** (`torch` is the only core dependency).
 - **Scoped config & timers:** Control defaults via `tools_cfg.override(...)` / `tools_cfg.reset()` and time custom blocks with `ExecutionTimer`.
@@ -47,10 +62,14 @@ pip install pteval
 Install a specific version:
 
 ```bash
-pip install pteval==1.2.0
+pip install pteval==1.3.0
 ```
 
 PyPI page: https://pypi.org/project/pteval/
+
+Documentation: https://pteval.readthedocs.io/en/latest/
+
+Release history: [CHANGELOG.md](CHANGELOG.md)
 
 Optional libraries:
 
@@ -113,6 +132,8 @@ tools.get_macs(model, x)                   # needs calflops or thop
 tools.get_flops(model, x)                  # needs calflops
 tools.get_gpu_mem_usage(model, x, peak=True)          # needs CUDA
 tools.get_inference_time(model, x)         # (mean, std) in ms
+tools.get_inference_time(model, x, adaptive=True)  # adaptive warmup + CI stop
+tools.calibrate_inf_param(model, x)        # recommend fixed skip/frequency settings
 tools.get_throughput(model, x)             # samples/second
 tools.get_environment_info()               # reproducibility metadata
 tools.compare_models(models, inputs)       # 95% CI and Welch t-test
@@ -129,7 +150,8 @@ tools.compare_runtimes(model, x)           # eager vs compile, AMP, INT8, ONNX
 | `get_macs` | Multiply-accumulate operations | `calflops` or `thop` |
 | `get_flops` | Floating-point operations | `calflops` |
 | `get_gpu_mem_usage` | GPU memory during inference | CUDA |
-| `get_inference_time` | Inference time in ms | - |
+| `get_inference_time` | Inference time in ms, with optional `adaptive=True` mode | - |
+| `calibrate_inf_param` | Adaptive timing run that recommends fixed skip/frequency settings | - |
 | `get_throughput` | Throughput in samples/second | - |
 | `get_environment_info` | Software, hardware, and timing metadata | - |
 | `compare_models` | 95% confidence intervals and Welch t-test | - |
@@ -182,6 +204,46 @@ latency = tools.get_inference_time(
 print(latency["model_1"]["p95"])
 ```
 
+### Adaptive statistical benchmarking
+
+Set `adaptive=True` to detect warmup stationarity and stop steady-state timing
+when the bootstrap confidence interval is narrow enough. This replaces the
+fixed `frequency`, `skip_first`, and `skip_last` schedule. Warmup can end early
+only after at least `min_warmup + 2 * warmup_window` runs, unless `max_warmup`
+is reached first.
+
+```python
+meta = {}
+latency = tools.get_inference_time(
+    model,
+    x,
+    device="cpu",
+    adaptive=True,
+    tol=0.01,
+    confidence=0.95,
+    include_percentiles=True,
+    adaptive_meta_out=meta,
+    fancy_print=False,
+)
+print(meta["model_1"]["total_runs"], meta["model_1"]["converged"])
+
+calibrated = tools.calibrate_inf_param(
+    model, x, device="cpu", tol=0.01, fancy_print=False
+)
+print(
+    calibrated["model_1"]["recommended_skip_first"],
+    calibrated["model_1"]["recommended_frequency"],
+)
+```
+
+The adaptive metadata includes `warmup_runs`, `steady_runs`, `total_runs`,
+`converged`, `stopped_reason`, `estimate_ms`, the bootstrap CI bounds, and
+`relative_half_width`. `evaluate_models` accepts `adaptive_inference=True`,
+`adaptive_tol`, `adaptive_min_runs`, `adaptive_max_runs`, and
+`adaptive_meta_out`. `compare_runtimes` accepts `adaptive=True`, `tol`,
+`min_runs`, and `max_runs` and returns per-runtime adaptive metadata under
+`adaptive`.
+
 ## Throughput
 
 Throughput is `batch_size * 1000 / mean_latency_ms`. The batch size is inferred
@@ -227,6 +289,7 @@ from pteval.utils import export_table
 print(export_table(result, export_format="markdown"))
 print(export_table(result, export_format="json"))
 print(export_table(result, export_format="csv"))
+print(export_table(result, export_format="latex", booktabs=True))
 ```
 
 ## Reproducibility and statistics
@@ -245,7 +308,7 @@ JSON exports from `evaluate_models` include this block under `_environment`. Add
 
 `get_inference_time(..., include_percentiles=True)` also returns `ci95_low` and
 `ci95_high` for the mean latency. `compare_models` tests pairs of models with
-Welch's t-test on raw runs:
+Welch's t-test and the Mann-Whitney U test on raw runs:
 
 ```python
 comparison = tools.compare_models(
@@ -316,16 +379,25 @@ result = compare_runtimes(
 ```
 
 `runtimes` must include `eager` as the baseline. Supported names are `eager`,
-`compile`, `amp`, `fp16`, `bf16`, `int8`, `onnx`, and `onnx_int8`. The `int8`
-variant runs on CPU only; `onnx_int8` works with ONNX Runtime on CPU and CUDA.
+`compile`, `torchscript`, `amp`, `fp16`, `bf16`, `int8`, `onnx`, and
+`onnx_int8`. The `int8` variant runs on CPU only; `onnx_int8` works with ONNX
+Runtime on CPU and CUDA. TorchScript needs a sample input and is timed in the
+same interleaved loop as eager.
+
+One-time setup is timed for `compile`, `torchscript`, `int8`, `onnx`, and
+`onnx_int8`. The cold first forward pass is included for `compile`, `onnx`,
+and `onnx_int8`; the steady-state latency is subtracted from it.
 
 The result includes latency statistics and percentiles, `size`, optional
-throughput, `speedup`, `compile_overhead_ms`, `breakeven_runs` (how many
-steady-state runs repay compile overhead), and output drift against eager:
-`max_abs_err`, `mean_abs_err`, `cosine_sim`, and `top1_match` when it applies.
-With `compute_significance=True`, `p_value` and `significant` compare each
-runtime against eager with a Welch t-test. Use `z_scores_t` to set the outlier
-threshold. With `include_environment=True`, the result includes the
+throughput, `speedup`, `compile_overhead_ms` (setup time; `None` for runtimes
+whose setup is not timed), `breakeven_runs` (how many steady-state runs repay
+that overhead, computed with the same location estimator as `speedup`),
+`n_total` and `n_retained` sample counts, and output drift against
+eager: `max_abs_err`, `mean_abs_err`, `cosine_sim`, and `top1_match` when it
+applies. With `compute_significance=True`, `p_value` and `significant` compare
+each runtime against eager with a Welch t-test, and `p_value_mann_whitney` and
+`significant_mann_whitney` use a Mann-Whitney U test. Use `z_scores_t` to set
+the outlier threshold. With `include_environment=True`, the result includes the
 `environment` dictionary. Set `export_format` to `csv`, `markdown`, `latex`,
 or `json`, and `export_path` to write a table. The `environment` key is never
 rendered as a table column.
@@ -347,6 +419,10 @@ with ONNXRuntimeWrapper(model, x, device="cpu") as wrapper:
 
 `torch.compile` needs PyTorch >= 2.0. ONNX export and ONNX Runtime need the
 optional `onnx` and `onnxruntime` packages from `pteval[runtimes]`.
+
+Pass `adaptive=True`, `tol`, `min_runs`, and `max_runs` to `compare_runtimes`
+to use adaptive timing for each runtime. The result includes an `adaptive`
+dictionary with warmup, steady-state, convergence, and CI metadata per runtime.
 
 ## Global settings
 
@@ -422,12 +498,20 @@ See `examples/4_transformers_and_wrappers.py` for a runnable walkthrough.
 
 - `examples/1_basic_usage.py`: basic `evaluate_models` usage.
 - `examples/2_work_with_tools.py`: individual tool functions.
-- `examples/3_advanced_features.py`: AMP, export, peak memory, and timers.
+- `examples/3_advanced_features.py`: AMP, export, peak memory, timers, and
+  adaptive timing.
 - `examples/4_transformers_and_wrappers.py`: tokenizers, wrappers, and
   Hugging Face-style inputs.
 - `examples/5_throughput_percentiles_and_export.py`: throughput, percentiles,
   AMP comparison, and LaTeX/Markdown/JSON export.
+- `examples/6_runtimes_statistics_and_scaling.py`: runtime variants, statistical
+  comparison, output drift, and batch-size scaling.
 - `examples/evaluate_famous_vision_models.py`: evaluate torchvision models.
+
+## Release notes
+
+- [CHANGELOG.md](CHANGELOG.md) lists every release.
+- GitHub releases: https://github.com/Enigma320/pteval/releases
 
 ## License
 
@@ -444,7 +528,7 @@ If you use `pteval` in your research or engineering benchmarks, please cite it:
   author  = {Amjadi Kolour, Mahdi},
   title   = {pteval: A PyTorch Model Evaluation Toolkit},
   url     = {https://github.com/Enigma320/pteval},
-  version = {1.2.0},
+  version = {1.3.0},
   year    = {2026}
 }
 ```

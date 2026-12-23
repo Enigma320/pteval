@@ -68,11 +68,16 @@ Each metric is also a standalone function in :mod:`~pteval.tools`.
    tools.get_flops(model, x)                     # needs calflops
    tools.get_gpu_mem_usage(model, x, peak=True)  # needs CUDA
    tools.get_inference_time(model, x)            # (mean, std) in ms
+   tools.get_inference_time(model, x, adaptive=True)  # adaptive warmup + CI stop
+   tools.calibrate_inf_param(model, x)           # recommend fixed timing settings
    tools.get_throughput(model, x)                # samples/second
    tools.get_environment_info()                  # reproducibility metadata
    tools.compare_models(models, inputs)          # 95% CI and Welch t-test
    tools.get_max_batch_size(model, x)            # largest OOM-free batch
    tools.sweep_batch_sizes(model, x)             # Pareto curve points
+   tools.compare_runtimes(model, x)              # eager vs compile, AMP, INT8, ONNX
+   tools.build_runtime_variants(model, x)        # build runtime variants
+   tools.get_output_drift(ref, candidates, x)    # compare outputs
 
 .. list-table::
    :header-rows: 1
@@ -100,7 +105,10 @@ Each metric is also a standalone function in :mod:`~pteval.tools`.
      - GPU memory during inference
      - CUDA
    * - ``get_inference_time``
-     - Inference time in ms
+     - Inference time in ms, with optional adaptive mode
+     - --
+   * - ``calibrate_inf_param``
+     - Adaptive run that recommends fixed timing settings
      - --
    * - ``get_throughput``
      - Throughput in samples/second
@@ -109,13 +117,22 @@ Each metric is also a standalone function in :mod:`~pteval.tools`.
      - Software, hardware, and timing metadata
      - --
    * - ``compare_models``
-     - 95% confidence intervals and Welch t-test
+     - 95% confidence intervals, Welch t-test, and Mann-Whitney U test
      - --
    * - ``get_max_batch_size``
      - Largest OOM-free batch size
      - --
    * - ``sweep_batch_sizes``
      - Latency and throughput per batch size
+     - --
+   * - ``compare_runtimes``
+     - Latency, speedup, overhead, and output drift per runtime
+     - ``onnx`` + ``onnxruntime`` for ONNX
+   * - ``build_runtime_variants``
+     - Eager, compile, AMP, FP16, BF16, INT8, and ONNX variants
+     - ``onnx`` + ``onnxruntime`` for ONNX
+   * - ``get_output_drift``
+     - Output difference against a reference model
      - --
 
 Models and inputs

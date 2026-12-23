@@ -4,7 +4,7 @@ import inspect
 import logging
 import warnings
 from collections.abc import Mapping
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -26,6 +26,18 @@ class model_wrapper(nn.Module):
     The wrapper can tokenize inputs, pass extra model arguments, call
     ``generate`` instead of ``forward``, and unpack mapping or positional
     inputs. See :meth:`__init__` for all options.
+
+    Examples:
+        >>> import torch
+        >>> import torch.nn as nn
+        >>> from pteval.utils import model_wrapper
+        >>> class AddModel(nn.Module):
+        ...     def forward(self, x1, x2):
+        ...         return x1 + x2
+        >>> wrapped = model_wrapper(AddModel(), unpack_positional=True)
+        >>> output = wrapped((torch.ones(1), torch.ones(1)))
+        >>> output.item()
+        2.0
     """
     def __init__(self,
                  model:                nn.Module,
@@ -35,7 +47,7 @@ class model_wrapper(nn.Module):
                  tokenizer:            Optional[Callable] = None,
                  tokenizer_args:       Optional[Dict[str, Any]] = None,
                  unpack_positional:    bool = False,
-                 ):
+                 ) -> None:
         """Create a wrapper for pteval model compatibility.
 
         Args:
@@ -74,6 +86,7 @@ class model_wrapper(nn.Module):
 
     @property
     def device(self) -> Optional[torch.device]:
+        """Optional[torch.device]: Device of the wrapped model, if any."""
         return get_model_device(self.model)
 
     def forward(self, x: Any) -> Any:
@@ -130,7 +143,7 @@ class model_wrapper(nn.Module):
             merged = {**x, **self.model_args}
             return target(**merged)
         return target(x, **self.model_args)
-def reconstruct_model(model):
+def reconstruct_model(model: nn.Module) -> model_wrapper:
     """Wrap a model so it can accept ``**inputs``.
 
     Args:
@@ -142,7 +155,16 @@ def reconstruct_model(model):
     return model_wrapper(model)
 
 def convert_to_multi_input(model_names: Iterable[str], inputs: Any) -> Dict[str, Any]:
-    r"""Return a dictionary that maps each model name to the same ``inputs``."""
+    r"""Map each model name to the same input payload.
+
+    Args:
+        model_names (Iterable[str]): Model names to use as dictionary keys.
+        inputs (Any): Input value shared by every model.
+
+    Returns:
+        Dict[str, Any]: Dictionary with one entry per model name, and every
+        entry points to ``inputs``.
+    """
     return {k: inputs for k in model_names}
 
 
@@ -188,6 +210,11 @@ def model_handler(models: Any) -> Dict[str, nn.Module]:
 
     Raises:
         TypeError: If ``models`` has an unsupported type.
+
+    Examples:
+        >>> models = model_handler(nn.Linear(2, 2))
+        >>> list(models)
+        ['model_1']
     """
     if isinstance(models, nn.Module):
         return {'model_1': models}
@@ -236,6 +263,12 @@ def input_handler(models: Dict[str, nn.Module], inputs: Any, auto_unpacking: boo
 
     Raises:
         TypeError: If ``inputs`` is ``None`` or has an unsupported type.
+
+    Examples:
+        >>> models = model_handler(nn.Linear(2, 2))
+        >>> inputs = input_handler(models, torch.randn(1, 2))
+        >>> list(inputs)
+        ['model_1']
     """
     if inputs is None:
         raise TypeError(
@@ -370,7 +403,10 @@ def device_handler(input_devices: Any = None) -> List[str]:
 
     return normalized
 
-def metrics_handler(input_metrics, input_devices: Optional[List[str]] = None) -> Dict[str, Any]:
+def metrics_handler(
+    input_metrics: Optional[Union[str, Iterable[str]]],
+    input_devices: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     r"""Validate metric names for the selected devices and environment.
 
     Args:
@@ -385,6 +421,10 @@ def metrics_handler(input_metrics, input_devices: Optional[List[str]] = None) ->
     Raises:
         ValueError: If no metric is given, no valid metric remains, or a
             metric/provider combination is invalid.
+
+    Examples:
+        >>> metrics_handler('num_par')
+        {'num_par': None}
     """
     if input_devices is None:
         input_devices = device_handler(None)

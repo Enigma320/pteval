@@ -16,6 +16,7 @@ from ..utils import (
     push_to_device,
     thop_exist,
 )
+from ..utils.device import _torch_flop_counter_available
 from .config import auto_update_defaults, tools_cfg
 
 _UNINITIALIZED_TENSOR_TYPES = tuple(
@@ -50,10 +51,12 @@ def _load_calflops_pipeline() -> Any:
 
 
 @auto_update_defaults
-def get_count_par(models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module],
-                  trainable_only: bool = True,
-                  fancy_print: bool = tools_cfg.fancy_print,
-                  **kwargs) -> Dict[str, int]:
+def get_count_par(
+    models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module],
+    trainable_only: bool = True,
+    fancy_print: bool = tools_cfg.fancy_print,
+    **kwargs: Any,
+) -> Dict[str, int]:
     r"""Count parameters for one or more models.
 
     Parameters are counted per model, not added across models. By default only
@@ -108,9 +111,15 @@ def get_count_par(models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module
     return out
 
 @auto_update_defaults
-def get_count_par_details(models: Union [Dict[str, nn.Module], List[nn.Module], nn.Module],
-                          max_depth: int = 4, trainable_only: bool = True, auto_unit: bool = tools_cfg.auto_unit,
-                          precision: int = tools_cfg.precision, fancy_print: bool=tools_cfg.fancy_print , **kwargs) -> Dict[str, Dict[str, str]]:
+def get_count_par_details(
+    models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module],
+    max_depth: int = 4,
+    trainable_only: bool = True,
+    auto_unit: bool = tools_cfg.auto_unit,
+    precision: int = tools_cfg.precision,
+    fancy_print: bool = tools_cfg.fancy_print,
+    **kwargs: Any,
+) -> Dict[str, Dict[str, str]]:
 
     r"""Return per-layer parameter details for one or more models.
 
@@ -172,7 +181,12 @@ def get_count_par_details(models: Union [Dict[str, nn.Module], List[nn.Module], 
     return out
 
 @auto_update_defaults
-def get_size(models :Union [Dict[str, nn.Module], List[nn.Module], nn.Module], fancy_print: bool=tools_cfg.fancy_print, include_buffers: bool = True, **kwargs)-> Dict[str, int]:
+def get_size(
+    models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module],
+    fancy_print: bool = tools_cfg.fancy_print,
+    include_buffers: bool = True,
+    **kwargs: Any,
+) -> Dict[str, int]:
 
     r"""Return storage size in bytes for one or more models.
 
@@ -252,20 +266,18 @@ def get_macs(
         :func:`get_size` for model storage size
 
     Args:
-        models (dict, list, or nn.Module): PyTorch model(s) to analyze.
-            Can be one of the following:
-
-            * A single ``nn.Module`` instance
-            * A list of ``nn.Module`` instances
-            * A dictionary mapping model names to ``nn.Module`` instances
-
-        inputs (dict, list, or torch.Tensor): Input(s) corresponding to ``models``.
-            Supports single tensors, tuples/lists, Hugging Face input mappings, or a
-            dictionary keyed by model names.
-        fancy_print (bool, optional): If ``True``, prints the output as a formatted table.
-            Defaults to the value from ``tools_cfg.fancy_print``.
-        **kwargs (Any, optional): Additional configuration overrides managed by
-            ``@auto_update_defaults`` (e.g., ``handle_args``, ``auto_unpacking``).
+        models (Union[Dict[str, nn.Module], List[nn.Module], nn.Module]):
+            PyTorch model(s) to analyze: a single ``nn.Module``, a list of
+            ``nn.Module`` instances, or a dictionary mapping model names to
+            ``nn.Module`` instances.
+        inputs (Union[Dict[str, Any], List[torch.Tensor], torch.Tensor]):
+            Input(s) corresponding to ``models``. Supports single tensors,
+            tuples or lists, Hugging Face input mappings, or a dictionary keyed
+            by model names.
+        fancy_print (bool, optional): If ``True``, print the output as a
+            formatted table. Defaults to ``tools_cfg.fancy_print``.
+        **kwargs (Any): Extra options filled by ``@auto_update_defaults``
+            (for example ``handle_args`` and ``auto_unpacking``).
 
     Returns:
         Dict[str, Union[int, str]]: Mapping from model names to their total MACs count.
@@ -278,8 +290,7 @@ def get_macs(
         ImportError: If neither ``calflops`` nor ``thop`` is installed.
         TypeError: If ``models`` or ``inputs`` has an unsupported type.
 
-    Example::
-
+    Examples:
         >>> import torch
         >>> import torch.nn as nn
         >>> model = nn.Sequential(
@@ -343,9 +354,12 @@ def get_macs(
                 model.train(prev_training)
                 inp_dev = None
                 cfp = None
+                if model_dev is not None and model_dev.type == "cuda":
+                    torch.cuda.empty_cache()
                 if end_error is not None and started and succeeded:
                     warnings.warn(
-                        f"Cannot estimate MACs for model '{model_id}': {end_error}",
+                        f"calflops measured MACs for model '{model_id}', but "
+                        f"cleanup failed: {end_error}",
                         RuntimeWarning,
                         stacklevel=2,
                     )
@@ -363,6 +377,9 @@ def get_macs(
                 for attr in ("total_ops", "total_params")
                 if attr in m._buffers
             }
+            existing_hooks = {
+                id(m): dict(m._forward_hooks) for m in model.modules()
+            }
             model.eval()
             try:
                 with torch.no_grad():
@@ -373,8 +390,18 @@ def get_macs(
                     for attr in ("total_ops", "total_params"):
                         if (id(m), attr) not in existing_buffers and attr in m._buffers:
                             del m._buffers[attr]
+                    saved_hooks = existing_hooks.get(id(m))
+                    if saved_hooks is not None:
+                        for hook_id in list(m._forward_hooks.keys()):
+                            if hook_id not in saved_hooks:
+                                del m._forward_hooks[hook_id]
+                        for hook_id, hook in saved_hooks.items():
+                            if hook_id not in m._forward_hooks:
+                                m._forward_hooks[hook_id] = hook
                 model.train(prev_training)
                 del inp_dev
+                if model_dev is not None and model_dev.type == "cuda":
+                    torch.cuda.empty_cache()
 
     out: Dict[str, Union[int, str]] = {}
     for model_id, model in models.items():
@@ -400,13 +427,17 @@ def get_flops(
     models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module],
     inputs: Union[Dict[str, Any], List[torch.Tensor], torch.Tensor],
     fancy_print: bool = tools_cfg.fancy_print,
+    backend: str = "auto",
     **kwargs: Any,
 ) -> Dict[str, Union[int, str]]:
     r"""Calculate the total Floating-Point Operations (FLOPs) for the provided model(s).
 
-    Computes per-model FLOPs for a single forward pass using the ``calflops`` library.
-    Each model is temporarily switched to evaluation mode under ``torch.no_grad()``,
-    and its original training mode is restored after profiling.
+    Computes per-model FLOPs for a single forward pass. The default backend is
+    ``calflops``. With ``backend="torch"``, or with ``backend="auto"`` when
+    ``calflops`` is absent on PyTorch >= 2.1, PyTorch's native
+    ``torch.utils.flop_counter.FlopCounterMode`` is used. Each model is
+    temporarily switched to evaluation mode under ``torch.no_grad()``, and its
+    original training mode is restored after profiling.
 
     .. seealso::
         :func:`get_macs` for Multiply-Accumulate Operations (MACs) calculation
@@ -414,20 +445,21 @@ def get_flops(
         :func:`get_size` for model storage size
 
     Args:
-        models (dict, list, or nn.Module): PyTorch model(s) to analyze.
-            Can be one of the following:
-
-            * A single ``nn.Module`` instance
-            * A list of ``nn.Module`` instances
-            * A dictionary mapping model names to ``nn.Module`` instances
-
-        inputs (dict, list, or torch.Tensor): Input(s) corresponding to ``models``.
-            Supports single tensors, tuples/lists, Hugging Face input mappings, or a
-            dictionary keyed by model names.
-        fancy_print (bool, optional): If ``True``, prints the output as a formatted table.
-            Defaults to the value from ``tools_cfg.fancy_print``.
-        **kwargs (Any, optional): Additional configuration overrides managed by
-            ``@auto_update_defaults`` (e.g., ``handle_args``, ``auto_unpacking``).
+        models (Union[Dict[str, nn.Module], List[nn.Module], nn.Module]):
+            PyTorch model(s) to analyze: a single ``nn.Module``, a list of
+            ``nn.Module`` instances, or a dictionary mapping model names to
+            ``nn.Module`` instances.
+        inputs (Union[Dict[str, Any], List[torch.Tensor], torch.Tensor]):
+            Input(s) corresponding to ``models``. Supports single tensors,
+            tuples or lists, Hugging Face input mappings, or a dictionary keyed
+            by model names.
+        fancy_print (bool, optional): If ``True``, print the output as a
+            formatted table. Defaults to ``tools_cfg.fancy_print``.
+        backend (str, optional): ``"auto"``, ``"calflops"``, or ``"torch"``.
+            ``"auto"`` uses calflops when installed, otherwise the native
+            PyTorch FlopCounterMode on PyTorch >= 2.1. Defaults to ``"auto"``.
+        **kwargs (Any): Extra options filled by ``@auto_update_defaults``
+            (for example ``handle_args`` and ``auto_unpacking``).
 
     Returns:
         Dict[str, Union[int, str]]: Mapping from model names to their total FLOPs count.
@@ -437,11 +469,11 @@ def get_flops(
         ``RuntimeWarning`` is issued. This matches :func:`get_macs`.
 
     Raises:
-        ImportError: If ``calflops`` is not installed.
+        ImportError: If the selected backend is unavailable.
+        ValueError: If ``backend`` is not supported.
         TypeError: If ``models`` or ``inputs`` has an unsupported type.
 
-    Example::
-
+    Examples:
         >>> import torch
         >>> import torch.nn as nn
         >>> model = nn.Sequential(
@@ -456,10 +488,32 @@ def get_flops(
     References:
         * ``calflops``: https://github.com/MrYxJ/calculate-flops.pytorch
     """
-    if not calflops_exist():
+    backend = str(backend).lower()
+    if backend not in ("auto", "calflops", "torch"):
+        raise ValueError(
+            f"backend must be 'auto', 'calflops', or 'torch', got {backend!r}."
+        )
+    calflops_ready = calflops_exist()
+    torch_ready = _torch_flop_counter_available()
+    if backend == "calflops" and not calflops_ready:
         raise ImportError(
             "Calculating FLOPs requires the 'calflops' library. "
             "Install it via: pip install calflops"
+        )
+    if backend == "torch" and not torch_ready:
+        raise ImportError(
+            "The native FLOPs backend needs PyTorch >= 2.1 with "
+            "torch.utils.flop_counter.FlopCounterMode. Install calflops or "
+            "upgrade PyTorch."
+        )
+    use_torch_backend = backend == "torch" or (
+        backend == "auto" and not calflops_ready and torch_ready
+    )
+    if not use_torch_backend and not calflops_ready:
+        raise ImportError(
+            "Calculating FLOPs requires the 'calflops' library on this PyTorch "
+            "version. Install it via: pip install calflops, or use PyTorch >= 2.1 "
+            "with backend='torch'."
         )
 
     if kwargs.get("handle_args", tools_cfg.handle_args):
@@ -468,7 +522,7 @@ def get_flops(
             models, inputs, kwargs.get("auto_unpacking", tools_cfg.auto_unpacking)
         )
 
-    CalFlopsPipline = _load_calflops_pipeline()
+    CalFlopsPipline = None if use_torch_backend else _load_calflops_pipeline()
 
     out: Dict[str, Union[int, str]] = {}
     for model_id, model in models.items():
@@ -486,15 +540,24 @@ def get_flops(
                 else inputs[model_id]
             )
             model.eval()
-            cfp = CalFlopsPipline(
-                model, include_backPropagation=False, compute_bp_factor=2
-            )
-            cfp.start_flops_calculate(ignore_list=None)
-            started = True
-            with torch.no_grad():
-                _ = model(inp_dev)
-            flops = int(cfp.get_total_flops(as_string=False))
-            succeeded = True
+            if use_torch_backend:
+                from torch.utils.flop_counter import FlopCounterMode
+
+                with FlopCounterMode(display=False) as counter:
+                    with torch.no_grad():
+                        _ = model(inp_dev)
+                flops = int(counter.get_total_flops())
+                succeeded = True
+            else:
+                cfp = CalFlopsPipline(
+                    model, include_backPropagation=False, compute_bp_factor=2
+                )
+                cfp.start_flops_calculate(ignore_list=None)
+                started = True
+                with torch.no_grad():
+                    _ = model(inp_dev)
+                flops = int(cfp.get_total_flops(as_string=False))
+                succeeded = True
         except Exception as e:
             warnings.warn(
                 f"Cannot estimate FLOPs for model '{model_id}': {e}",
@@ -511,9 +574,12 @@ def get_flops(
             inp_dev = None
             cfp = None
             model.train(prev_training)
+            if model_dev is not None and model_dev.type == "cuda":
+                torch.cuda.empty_cache()
             if end_error is not None and started and succeeded:
                 warnings.warn(
-                    f"Cannot estimate FLOPs for model '{model_id}': {end_error}",
+                    f"calflops measured FLOPs for model '{model_id}', but "
+                    f"cleanup failed: {end_error}",
                     RuntimeWarning,
                     stacklevel=2,
                 )

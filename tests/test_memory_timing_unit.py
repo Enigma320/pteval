@@ -320,7 +320,7 @@ def test_get_inference_time_mocked_mps_and_xpu(backend):
     x = torch.randn(1, 4)
     patches = [patch("pteval.tools.timing.push_to_device", side_effect=lambda data, dev: data)]
     if backend == "mps":
-        patches.append(patch("pteval.tools.timing.mps_available", return_value=True))
+        patches.append(patch("pteval.utils.device.mps_available", return_value=True))
     else:
         patches.append(
             patch.object(

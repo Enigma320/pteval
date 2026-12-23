@@ -1,5 +1,6 @@
 """
-Advanced pteval features: AMP, table export, peak GPU memory, and timers.
+Advanced pteval features: AMP, table export, peak GPU memory, timers, and
+adaptive timing.
 
 Run this file on any machine. CUDA and MPS parts are skipped when unavailable.
 """
@@ -132,3 +133,46 @@ stats = ExecutionTimer.benchmark_function(
     model, x, runs=5, warmup=1, cuda_sync=True, print_result=False
 )
 print(f"benchmark_function avg: {stats['avg'] * 1000:.3f} ms")
+
+
+# ---------------------------------------------------------------------------
+print("\n[EXAMPLE 6] Adaptive timing and fixed-schedule calibration")
+adaptive_meta = {}
+adaptive_result = tools.get_inference_time(
+    model,
+    x,
+    device="cpu",
+    adaptive=True,
+    tol=0.05,
+    min_warmup=2,
+    max_warmup=10,
+    warmup_window=2,
+    min_runs=6,
+    max_runs=20,
+    check_every=2,
+    bootstrap_resamples=100,
+    adaptive_meta_out=adaptive_meta,
+    fancy_print=False,
+)
+print("Adaptive latency (ms):", adaptive_result)
+print("Adaptive metadata:", adaptive_meta["model_1"])
+
+calibrated = tools.calibrate_inf_param(
+    model,
+    x,
+    device="cpu",
+    tol=0.05,
+    min_warmup=2,
+    max_warmup=10,
+    warmup_window=2,
+    min_runs=6,
+    max_runs=20,
+    check_every=2,
+    bootstrap_resamples=100,
+    fancy_print=False,
+)
+print(
+    "Recommended fixed schedule: skip_first="
+    f"{calibrated['model_1']['recommended_skip_first']} "
+    f"frequency={calibrated['model_1']['recommended_frequency']}"
+)

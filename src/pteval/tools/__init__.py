@@ -26,7 +26,12 @@ from .runtimes import (
 )
 from .scaling import get_max_batch_size, sweep_batch_sizes
 from .statistics import compare_models
-from .timing import ExecutionTimer, get_inference_time, get_throughput
+from .timing import (
+    ExecutionTimer,
+    calibrate_inf_param,
+    get_inference_time,
+    get_throughput,
+)
 
 __all__ = [
     "get_count_par",
@@ -37,6 +42,7 @@ __all__ = [
     "get_gpu_mem_usage",
     "get_inference_time",
     "get_throughput",
+    "calibrate_inf_param",
     "get_environment_info",
     "compare_models",
     "get_max_batch_size",

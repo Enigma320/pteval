@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import platform
+import subprocess
 from collections.abc import Mapping
 from contextlib import nullcontext
 from importlib.util import find_spec
@@ -17,6 +18,57 @@ from .formatting import cprint
 def _optional_tf32(backend: Any) -> Optional[bool]:
     value = getattr(backend, "allow_tf32", None)
     return None if value is None else bool(value)
+
+
+_GENERIC_CPU_TOKENS = frozenset(
+    {"", "x86_64", "amd64", "aarch64", "arm", "arm64", "i386", "i686"}
+)
+
+
+def _read_linux_cpu_model() -> Optional[str]:
+    """Read a CPU model name from ``/proc/cpuinfo`` on Linux."""
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                key, _, value = line.partition(":")
+                if key.strip().lower() in ("model name", "hardware"):
+                    model = value.strip()
+                    if model:
+                        return model
+    except OSError:
+        return None
+    return None
+
+
+def _read_macos_cpu_model() -> Optional[str]:
+    """Read a CPU model name with ``sysctl`` on macOS."""
+    try:
+        result = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    model = (result.stdout or "").strip()
+    return model or None
+
+
+def _cpu_model() -> Optional[str]:
+    """Return a descriptive CPU model name, or ``None`` if unavailable."""
+    processor = platform.processor()
+    if processor and processor.strip().lower() not in _GENERIC_CPU_TOKENS:
+        return processor
+    try:
+        system = platform.system().lower()
+        if system == "linux":
+            return _read_linux_cpu_model()
+        if system == "darwin":
+            return _read_macos_cpu_model()
+    except Exception:
+        return None
+    return None
 
 
 def get_environment_info(
@@ -58,18 +110,22 @@ def get_environment_info(
         Dict[str, Any]: Environment metadata. Keys include ``pteval_version``,
         ``python_version``, ``os``, ``torch_version``, ``cuda_version``,
         ``cudnn_version``, ``cuda_available``, ``cuda_device_count``,
-        ``gpu_name``, ``cpu_model``, ``cpu_count``, ``torch_num_threads``,
-        ``tf32_matmul``, ``tf32_cudnn``,
+        ``gpu_name``, ``gpu_total_memory_bytes``,
+        ``cuda_compute_capability``, ``cpu_model``, ``cpu_count``,
+        ``torch_num_threads``, ``torch_num_interop_threads``,
+        ``mps_available``, ``tf32_matmul``, ``tf32_cudnn``,
+        ``allow_bf16_reduced_precision_reduction``,
+        ``deterministic_algorithms``,
         ``allow_fp16_reduced_precision_reduction``, ``cudnn_benchmark``,
         ``cudnn_deterministic``, ``onnxruntime_version``,
         ``onnxruntime_providers``, ``device``, ``amp_enabled``, ``amp_dtype``,
         ``timed_runs``, ``skip_first_runs``, and ``skip_last_runs``. Missing
         values are ``None``.
 
-    Example:
+    Examples:
         >>> info = get_environment_info(device="cpu", use_amp=False, frequency=25)
-        >>> info["python_version"]
-        '3.8.6'
+        >>> isinstance(info["python_version"], str)
+        True
         >>> "torch_version" in info
         True
     """
@@ -89,17 +145,68 @@ def get_environment_info(
 
     device_str = str(device).lower() if device is not None else None
     gpu_name = None
+    gpu_index: Optional[int] = None
     if cuda_available and cuda_device_count > 0:
         try:
             if device_str is not None and device_str.startswith("cuda"):
                 parsed = torch.device(device_str)
-                gpu_index = parsed.index if parsed.index is not None else 0
+                gpu_index = (
+                    parsed.index
+                    if parsed.index is not None
+                    else torch.cuda.current_device()
+                )
             else:
                 gpu_index = 0
             if 0 <= gpu_index < cuda_device_count:
                 gpu_name = torch.cuda.get_device_name(gpu_index)
         except Exception:
             gpu_name = None
+    gpu_total_memory_bytes = None
+    cuda_compute_capability = None
+    if gpu_index is not None and 0 <= gpu_index < cuda_device_count:
+        try:
+            properties = torch.cuda.get_device_properties(gpu_index)
+            total_memory = getattr(properties, "total_memory", None)
+            if isinstance(total_memory, (int, float)):
+                gpu_total_memory_bytes = int(total_memory)
+            major = getattr(properties, "major", None)
+            minor = getattr(properties, "minor", None)
+            if isinstance(major, int) and isinstance(minor, int):
+                cuda_compute_capability = f"{major}.{minor}"
+        except Exception:
+            gpu_total_memory_bytes = None
+            cuda_compute_capability = None
+
+    torch_num_interop_threads = None
+    try:
+        torch_num_interop_threads = int(torch.get_num_interop_threads())
+    except Exception:
+        torch_num_interop_threads = None
+    mps_backend_available = None
+    try:
+        mps_backend_available = bool(mps_available())
+    except Exception:
+        mps_backend_available = None
+    allow_bf16_reduced_precision_reduction = None
+    try:
+        bf16_flag = getattr(
+            torch.backends.cuda.matmul,
+            "allow_bf16_reduced_precision_reduction",
+            None,
+        )
+        if bf16_flag is not None:
+            allow_bf16_reduced_precision_reduction = bool(bf16_flag)
+    except Exception:
+        allow_bf16_reduced_precision_reduction = None
+    deterministic_algorithms = None
+    try:
+        deterministic_check = getattr(
+            torch, "are_deterministic_algorithms_enabled", None
+        )
+        if callable(deterministic_check):
+            deterministic_algorithms = bool(deterministic_check())
+    except Exception:
+        deterministic_algorithms = None
 
     tf32_matmul = None
     allow_fp16_reduced_precision_reduction = None
@@ -151,9 +258,17 @@ def get_environment_info(
         "cuda_available": cuda_available,
         "cuda_device_count": cuda_device_count,
         "gpu_name": gpu_name,
-        "cpu_model": platform.processor() or None,
+        "cpu_model": _cpu_model(),
         "cpu_count": os.cpu_count(),
         "torch_num_threads": torch.get_num_threads(),
+        "torch_num_interop_threads": torch_num_interop_threads,
+        "mps_available": mps_backend_available,
+        "gpu_total_memory_bytes": gpu_total_memory_bytes,
+        "cuda_compute_capability": cuda_compute_capability,
+        "allow_bf16_reduced_precision_reduction": (
+            allow_bf16_reduced_precision_reduction
+        ),
+        "deterministic_algorithms": deterministic_algorithms,
         "tf32_matmul": tf32_matmul,
         "tf32_cudnn": _optional_tf32(torch.backends.cudnn),
         "allow_fp16_reduced_precision_reduction": (
@@ -172,17 +287,62 @@ def get_environment_info(
     }
 
 
-def thop_exist():
+def thop_exist() -> bool:
+    """Return ``True`` when the optional ``thop`` package is importable."""
     spec = find_spec("thop")
-    return True if spec is not None else False
+    return spec is not None
 
-def calflops_exist():
+def calflops_exist() -> bool:
+    """Return ``True`` when the optional ``calflops`` package is importable."""
     spec = find_spec("calflops")
-    return True if spec is not None else False
+    return spec is not None
+
+def _torch_flop_counter_available() -> bool:
+    """Return ``True`` when PyTorch provides the native FLOP counter."""
+    try:
+        from torch.utils.flop_counter import FlopCounterMode  # noqa: F401
+    except Exception:
+        return False
+    return True
 
 def mps_available() -> bool:
-    """Return True if Apple Silicon MPS backend is available."""
+    """Return ``True`` if the Apple Silicon MPS backend is available.
+
+    Returns:
+        bool: ``True`` when ``torch.backends.mps.is_available()`` reports an
+        available MPS backend.
+
+    Examples:
+        >>> isinstance(mps_available(), bool)
+        True
+    """
     return hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+
+
+def _validate_device(device: Union[str, torch.device]) -> torch.device:
+    """Validate a device string and its CUDA index, then return a device."""
+    device_str = str(device).lower()
+    if device_str.startswith("mps") and not mps_available():
+        raise RuntimeError("MPS is not available on this system.")
+    if device_str.startswith("xpu") and not (
+        hasattr(torch, "xpu") and torch.xpu.is_available()
+    ):
+        raise RuntimeError("XPU is not available on this system.")
+    if device_str.startswith("cuda"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA is not available. A CUDA-enabled GPU is required."
+            )
+        torch_dev = torch.device(device_str)
+        if torch_dev.index is not None:
+            device_count = torch.cuda.device_count()
+            if device_count > 0 and torch_dev.index >= device_count:
+                raise ValueError(
+                    f"CUDA device index {torch_dev.index} is out of range; "
+                    f"found {device_count} CUDA device(s)."
+                )
+        return torch_dev
+    return torch.device(device_str)
 
 def require_cuda(context: Optional[str] = None) -> None:
     """Raise ``RuntimeError`` if CUDA is not available.
@@ -198,7 +358,7 @@ def require_cuda(context: Optional[str] = None) -> None:
         raise RuntimeError(f"CUDA is not available. A CUDA-enabled GPU is required{suffix}.")
 
 
-def get_available_devices(_all=False)-> List[str]:
+def get_available_devices(_all: bool = False) -> List[str]:
     """Return available device names.
 
     Args:
@@ -209,6 +369,10 @@ def get_available_devices(_all=False)-> List[str]:
     Returns:
         List[str]: Device names such as ``'cpu'``, ``'cuda:0'``, ``'mps'``, and
         ``'xpu'``.
+
+    Examples:
+        >>> 'cpu' in get_available_devices()
+        True
     """
 
     devices= ['cpu']
@@ -241,12 +405,20 @@ def get_available_devices(_all=False)-> List[str]:
 def get_available_metrics(verbose: bool = False) -> List[str]:
     """Return metrics supported by the current hardware and libraries.
 
+    ``'flops'`` is included when ``calflops`` is installed or when PyTorch >=
+    2.1 provides the native ``torch.utils.flop_counter.FlopCounterMode``.
+    ``'macs'`` is included only when ``calflops`` or ``thop`` is installed.
+
     Args:
         verbose (bool, optional): If ``True``, print optional dependency hints.
             Defaults to ``False``.
 
     Returns:
         List[str]: Supported metric names.
+
+    Examples:
+        >>> 'num_par' in get_available_metrics()
+        True
     """
 
     all_metrics = ['num_par', 'inf_cpu']
@@ -265,21 +437,27 @@ def get_available_metrics(verbose: bool = False) -> List[str]:
     if calflops_exist():
         all_metrics.append('flops')
         all_metrics.append('macs')
-    elif thop_exist():
-        all_metrics.append('macs')
-    elif verbose:
-        cprint.info(
-            "If you want to estimate MACs or FLOPs too, You should install the required libraries. "
-            "For PyTorch versions higher than 2.0.0, we recommend installing the calflops library, "
-            "which provides estimation of both MACs and FLOPs metrics, Otherwise, you can use thop "
-            "library for estimate MACs only. If neither of these metrics is important to you, "
-            "feel free to ignore this message :) "
-        )
+    else:
+        if thop_exist():
+            all_metrics.append('macs')
+        if _torch_flop_counter_available():
+            all_metrics.append('flops')
+        if verbose:
+            cprint.info(
+                "If you want to estimate MACs or FLOPs too, You should install the required libraries. "
+                "On PyTorch versions 2.1 and higher, FLOPs can be estimated natively by torch without "
+                "extra libraries. For PyTorch versions higher than 2.0.0, we recommend installing the "
+                "calflops library, which provides estimation of both MACs and FLOPs metrics, "
+                "Otherwise, you can use thop library for estimate MACs only. If neither of these "
+                "metrics is important to you, feel free to ignore this message :) "
+            )
 
     all_metrics.append('size')
     return all_metrics
 
-def push_to_device(data, device='cpu', _detach=False):
+def push_to_device(
+    data: Any, device: Union[str, torch.device] = "cpu", _detach: bool = False
+) -> Any:
     r"""Move all tensors in a nested input to a device.
 
     Args:
@@ -291,6 +469,11 @@ def push_to_device(data, device='cpu', _detach=False):
 
     Returns:
         Any: Input with the same structure and tensors on ``device``.
+
+    Examples:
+        >>> moved = push_to_device({'x': torch.ones(2)}, 'cpu')
+        >>> moved['x'].device.type
+        'cpu'
     """
 
     if isinstance(data, torch.Tensor):
@@ -313,6 +496,10 @@ def find_tensor_device(data: Any) -> Optional[torch.device]:
     Returns:
         Optional[torch.device]: Device of the first tensor, or ``None`` if no
         tensor is found.
+
+    Examples:
+        >>> find_tensor_device([torch.ones(2)]).type
+        'cpu'
     """
 
     if isinstance(data, torch.Tensor):
@@ -331,7 +518,19 @@ def find_tensor_device(data: Any) -> Optional[torch.device]:
 
 
 def get_model_device(model: nn.Module) -> Optional[torch.device]:
-    """Return the device of the model's first parameter or buffer, or ``None`` if empty."""
+    """Return the device of the model's first parameter or buffer.
+
+    Args:
+        model (nn.Module): Model to inspect.
+
+    Returns:
+        Optional[torch.device]: Device of the first parameter or buffer, or
+        ``None`` when the model has no parameters or buffers.
+
+    Examples:
+        >>> get_model_device(nn.Linear(2, 2)).type
+        'cpu'
+    """
     param = next(model.parameters(), None)
     if param is not None:
         return param.device
@@ -342,7 +541,12 @@ def get_model_device(model: nn.Module) -> Optional[torch.device]:
 
 
 def sync_device(device: Union[str, torch.device]) -> None:
-    """Synchronize accelerator execution for ``cuda``, ``mps``, or ``xpu`` devices."""
+    """Synchronize accelerator execution for ``cuda``, ``mps``, or ``xpu`` devices.
+
+    Args:
+        device (Union[str, torch.device]): Device to synchronize. CPU devices
+            are a no-op.
+    """
     torch_dev = torch.device(device)
     if torch_dev.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(torch_dev)
@@ -420,8 +624,9 @@ class metrics(metaclass=_MetricsMeta):
 
     Constants are ``num_par``, ``inf_cpu``, ``inf_gpu``, ``gpu_mem``, ``flops``,
     ``macs``, ``size``, ``throughput``, ``throughput_cpu``, and ``throughput_gpu``.
-    ``flops`` needs ``calflops``; ``macs`` needs ``calflops`` or ``thop``;
-    ``gpu_mem`` needs CUDA.
+    ``flops`` uses ``calflops`` when installed, or PyTorch >= 2.1's native
+    ``torch.utils.flop_counter.FlopCounterMode`` otherwise; ``macs`` needs
+    ``calflops`` or ``thop``; ``gpu_mem`` needs CUDA.
 
     Dynamic list properties include ``_all_metrics``, ``_all_available_metrics``,
     ``_all_cpu_metrics``, ``_all_cuda_metrics``, ``_all_mps_metrics``, and
@@ -502,17 +707,14 @@ class devices(metaclass=_DevicesMeta):
     xpu = "xpu"  # Intel GPU
 
 class pthelper:
-    r"""
+    r"""Helper to select devices and metrics for evaluation more easily.
 
-    this class helps to select devices and metrics for evaluation more easily.
+    * :attr:`devices`: helps to select devices for evaluation more easily.
 
-    * :attr:`devices`: helps to select devices for evaluation more easily
+    * :attr:`metrics`: helps to select metrics for evaluation more easily.
 
-    * :attr:`metrics`: helps to select metrics for evaluation more easily
-
-    NOTE:
-
-        Each item has it own documents.
+    Note:
+        Each item has its own docs.
 
     """
     metrics = metrics

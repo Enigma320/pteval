@@ -1,9 +1,10 @@
 r"""Torch Model Evaluator
 
-This package contains practical benchmarks to more fairly compare different PyTorch-based neural networks model(s).
-This package contains two main sections including `evaluate_models` and `Tools`.
-In the evaluate_models section, general comparisons are made simply.
-In the "Tools" section, the various metrics as functions are conveniently available individually.
+This package contains practical benchmarks to more fairly compare different
+PyTorch-based neural network models.
+It has two main sections: :func:`evaluate_models` and :mod:`pteval.tools`.
+In the :func:`evaluate_models` section, general comparisons are made simply.
+In the ``Tools`` section, the individual metrics are available as functions.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from .tools import (
     ExecutionTimer,
     ONNXRuntimeWrapper,
     build_runtime_variants,
+    calibrate_inf_param,
     compare_models,
     compare_runtimes,
     devices,

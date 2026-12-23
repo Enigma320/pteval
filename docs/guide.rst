@@ -46,6 +46,44 @@ directly. Percentile output includes ``mean``, ``std``, ``p50``, ``p95``, and
    )
    print(latency["model_1"]["p95"])
 
+Adaptive timing
+---------------
+
+Set ``adaptive=True`` to detect warmup stability and stop steady-state timing
+when the bootstrap confidence interval is narrow enough. This replaces the
+fixed ``frequency``, ``skip_first``, and ``skip_last`` schedule. Warmup can end
+early only after at least ``min_warmup + 2 * warmup_window`` runs, unless
+``max_warmup`` is reached first.
+
+.. code-block:: python
+
+   meta = {}
+   latency = tools.get_inference_time(
+       model,
+       x,
+       device="cpu",
+       adaptive=True,
+       tol=0.01,
+       confidence=0.95,
+       include_percentiles=True,
+       adaptive_meta_out=meta,
+       fancy_print=False,
+   )
+   print(meta["model_1"]["total_runs"], meta["model_1"]["converged"])
+
+   calibrated = tools.calibrate_inf_param(
+       model, x, device="cpu", tol=0.01, fancy_print=False
+   )
+   print(
+       calibrated["model_1"]["recommended_skip_first"],
+       calibrated["model_1"]["recommended_frequency"],
+   )
+
+``evaluate_models`` accepts ``adaptive_inference=True``, ``adaptive_tol``,
+``adaptive_min_runs``, ``adaptive_max_runs``, and ``adaptive_meta_out``.
+``compare_runtimes`` accepts ``adaptive=True``, ``tol``, ``min_runs``, and
+``max_runs``.
+
 Throughput
 ----------
 
@@ -179,7 +217,8 @@ Examples
 
 - ``examples/1_basic_usage.py``: basic ``evaluate_models`` usage.
 - ``examples/2_work_with_tools.py``: individual tool functions.
-- ``examples/3_advanced_features.py``: AMP, export, peak memory, and timers.
+- ``examples/3_advanced_features.py``: AMP, export, peak memory, timers, and
+  adaptive timing.
 - ``examples/4_transformers_and_wrappers.py``: tokenizers, wrappers, and
   Hugging Face-style inputs.
 - ``examples/5_throughput_percentiles_and_export.py``: throughput,

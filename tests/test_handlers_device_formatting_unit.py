@@ -378,12 +378,13 @@ def test_evaluate_models_fancy_print_false_suppresses_stdout(tmp_path, capsys):
     assert out_file.exists()
     assert capsys.readouterr().out == ""
 
-    evaluate_models(
-        model,
-        inputs=torch.randn(1, 4),
-        metrics=["size"],
-        devices="cpu",
-        export_format="csv",
-        fancy_print=False,
-    )
+    with pytest.warns(UserWarning, match="discarded"):
+        evaluate_models(
+            model,
+            inputs=torch.randn(1, 4),
+            metrics=["size"],
+            devices="cpu",
+            export_format="csv",
+            fancy_print=False,
+        )
     assert capsys.readouterr().out == ""

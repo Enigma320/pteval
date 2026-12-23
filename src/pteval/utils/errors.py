@@ -9,7 +9,21 @@ from .formatting import cprint
 
 
 def classify_pt_error(err: Union[Exception, str]) -> str:
-    """Classify common PyTorch forward-pass errors into short tags."""
+    """Classify common PyTorch forward-pass errors into short tags.
+
+    Args:
+        err (Union[Exception, str]): Exception instance or error message.
+
+    Returns:
+        str: One of ``"OutOfMem"``, ``"DevErr"``, ``"DtypeErr"``,
+        ``"BadShape"``, ``"BadArgs"``, or ``"ERROR"``.
+
+    Examples:
+        >>> classify_pt_error(RuntimeError("CUDA out of memory"))
+        'OutOfMem'
+        >>> classify_pt_error("size mismatch")
+        'BadShape'
+    """
     # Safely check OOM exception classes added in newer PyTorch versions (1.13+ / 2.x)
     oom_classes = tuple(
         cls for cls in (
@@ -67,11 +81,19 @@ def forward_errors(model: nn.Module, inputs: Any, verbose: bool = False) -> Unio
         model (torch.nn.Module): The PyTorch model to be tested.
         inputs (Any): The input passed to the model. Can be a tensor or a structure
             supported by the model (e.g., a dictionary for ``model(**inputs)``).
-        verbose (bool): If ``True``, print the full error message. (Default is ``False``)
+        verbose (bool, optional): If ``True``, print the full error message.
+            Defaults to ``False``.
 
     Returns:
         Union[bool, str]: ``False`` if the forward pass succeeds. Otherwise, a short
         error tag from :func:`classify_pt_error` (e.g., ``"OutOfMem"``, ``"BadShape"``).
+
+    Examples:
+        >>> model = nn.Linear(2, 2)
+        >>> forward_errors(model, torch.randn(1, 2))
+        False
+        >>> forward_errors(model, torch.randn(1, 3))
+        'BadShape'
     """
 
     prev_training = model.training
@@ -89,16 +111,22 @@ def forward_errors(model: nn.Module, inputs: Any, verbose: bool = False) -> Unio
         model.train(prev_training)
 
 
-def get_error_types_of_models(models: Dict[str, nn.Module], inputs: Dict[str, Any], type_of_err: str = "OutOfMem", verbose: bool = False) -> List[str]:
+def get_error_types_of_models(
+    models: Dict[str, nn.Module],
+    inputs: Dict[str, Any],
+    type_of_err: str = "OutOfMem",
+    verbose: bool = False,
+) -> List[str]:
     r"""
     Return the names of the models whose forward pass fails with the given error tag.
 
     Args:
         models (Dict[str, nn.Module]): Mapping from model names to models.
         inputs (Dict[str, Any]): Mapping from model names to inputs.
-        type_of_err (str): Error tag to select, e.g., ``"OutOfMem"``. (Default is ``"OutOfMem"``)
-        verbose (bool): If ``True``, print the full error message for failures.
-            (Default is ``False``)
+        type_of_err (str, optional): Error tag to select, for example
+            ``"OutOfMem"``. Defaults to ``"OutOfMem"``.
+        verbose (bool, optional): If ``True``, print the full error message for
+            failures. Defaults to ``False``.
 
     Returns:
         List[str]: Names of the models that fail with ``type_of_err``.

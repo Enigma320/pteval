@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from contextlib import nullcontext
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -20,15 +20,19 @@ from .config import auto_update_defaults, tools_cfg
 
 
 @auto_update_defaults
-def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.Module],
-                      inputs: Optional[Union [Dict[str, torch.Tensor], List [torch.Tensor], torch.Tensor]] = None,
-                      fancy_print: bool = tools_cfg.fancy_print,
-                      device: Union[str, torch.device] = "cuda:0",
-                      peak: bool = False,
-                      use_amp: bool = False,
-                      amp_dtype: Optional[torch.dtype] = None,
-                      reserved: bool = False,
-                      **kwargs) -> Dict[str, Union[int, str]]:
+def get_gpu_mem_usage(
+    models: Union[Dict[str, nn.Module], List[nn.Module], nn.Module],
+    inputs: Optional[
+        Union[Dict[str, torch.Tensor], List[torch.Tensor], torch.Tensor]
+    ] = None,
+    fancy_print: bool = tools_cfg.fancy_print,
+    device: Union[str, torch.device] = "cuda:0",
+    peak: bool = False,
+    use_amp: bool = False,
+    amp_dtype: Optional[torch.dtype] = None,
+    reserved: bool = False,
+    **kwargs: Any,
+) -> Dict[str, Union[int, str]]:
 
     r"""Measure GPU memory usage during inference in bytes.
 
@@ -88,21 +92,12 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
         )
 
     device = str(device).lower()
-    torch_dev = torch.device(device)
+    torch_dev = device_utils._validate_device(device)
     if torch_dev.type != "cuda":
         raise ValueError(f"Expected a CUDA device, but got '{device}'.")
     _amp_ctx = device_utils._make_amp_ctx(torch_dev.type, use_amp, amp_dtype)
 
     cuda_device_count = torch.cuda.device_count()
-    if (
-        torch_dev.index is not None
-        and cuda_device_count > 0
-        and torch_dev.index >= cuda_device_count
-    ):
-        raise ValueError(
-            f"CUDA device index {torch_dev.index} is out of range; "
-            f"found {cuda_device_count} CUDA device(s)."
-        )
     cuda_device_idx = (
         torch_dev.index if torch_dev.index is not None else torch.cuda.current_device()
     )
@@ -123,7 +118,6 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
         model_devices = {
             t.device
             for t in list(model.parameters()) + list(model.buffers())
-            if t.device.type != "cpu"
         }
         if len(model_devices) > 1:
             dev_list = ", ".join(sorted(str(d) for d in model_devices))
@@ -137,23 +131,22 @@ def get_gpu_mem_usage(models: Union [Dict[str, nn.Module], List[nn.Module], nn.M
     for id, model in models.items():
         prev_training = model.training
         orig_device = get_model_device(model)
-        model.cpu()
-        model.eval()
         inp_dev = None
 
         with cuda_ctx:
-            torch.cuda.synchronize(cuda_device_idx)
-            torch.cuda.empty_cache()
-            pre_allocated = (
-                torch.cuda.memory_reserved(cuda_device_idx)
-                if reserved
-                else torch.cuda.memory_allocated(cuda_device_idx)
-            )
-
-            if peak:
-                torch.cuda.reset_peak_memory_stats(cuda_device_idx)
             output = None
             try:
+                model.cpu()
+                model.eval()
+                torch.cuda.synchronize(cuda_device_idx)
+                torch.cuda.empty_cache()
+                pre_allocated = (
+                    torch.cuda.memory_reserved(cuda_device_idx)
+                    if reserved
+                    else torch.cuda.memory_allocated(cuda_device_idx)
+                )
+                if peak:
+                    torch.cuda.reset_peak_memory_stats(cuda_device_idx)
                 model.to(device)
                 if inputs[id] is not None:
                     inp_dev = push_to_device(inputs[id], device)

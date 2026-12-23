@@ -133,7 +133,9 @@ def test_get_output_drift_reports_errors_and_handles_output_containers():
 
     scalar_ref = nn.Linear(4, 1)
     drift_scalar = get_output_drift(scalar_ref, {"copy": nn.Linear(4, 1)}, x)
-    assert "top1_match" in drift_scalar["copy"]
+    assert "top1_match" not in drift_scalar["copy"]
+    assert "rel_l2_err" in drift_scalar["copy"]
+    assert drift_scalar["copy"]["nonfinite_count"] == 0
 
     class BadOutput(nn.Module):
         def forward(self, x):
@@ -360,7 +362,8 @@ def test_compare_runtimes_reports_speedup_overhead_drift_and_exports(tmp_path):
         )
     assert out["speedup"]["eager"] == 1.0
     assert out["speedup"]["amp"] > 0
-    assert out["compile_overhead_ms"]["eager"] == 0.0
+    assert out["compile_overhead_ms"]["eager"] is None
+    assert out["compile_overhead_ms"]["amp"] is None
     assert out["compile_overhead_ms"]["compile"] is not None
     assert out["compile_overhead_ms"]["compile"] > 0.0
     assert out["breakeven_runs"]["eager"] is None
@@ -510,7 +513,9 @@ def test_compare_runtimes_onnx_default_tmpdir_and_fancy_print(capsys):
     assert "runtime comparison" in captured.out
     assert "| Model" in captured.out
     assert out["speedup"]["onnx"] > 0
-    assert out["compile_overhead_ms"] == {"eager": 0.0, "onnx": 0.0}
+    assert out["compile_overhead_ms"]["eager"] is None
+    assert out["compile_overhead_ms"]["onnx"] > 0.0
+    assert out["breakeven_runs"]["eager"] is None
 
 
 def test_onnxruntime_wrapper_exports_manages_tempdir_and_context_manager(tmp_path):
@@ -590,6 +595,33 @@ def test_compare_runtimes_include_environment_and_compile_options():
     assert out["environment"]["device"] == "cpu"
     assert out["environment"]["timed_runs"] == 5
     assert "breakeven_runs" in out
+
+
+def test_build_runtime_variants_torchscript_shared_timing_loop():
+    model = _tiny_model()
+    x = torch.randn(2, 8)
+    variants = build_runtime_variants(model, x, runtimes=("eager", "torchscript"))
+    assert set(variants) == {"eager", "torchscript"}
+    with torch.no_grad():
+        assert torch.allclose(
+            variants["eager"](x), variants["torchscript"](x), atol=1e-5
+        )
+    with pytest.raises(ValueError, match="inputs are required to build TorchScript"):
+        build_runtime_variants(model, runtimes=("eager", "torchscript"))
+    out = compare_runtimes(
+        model,
+        x,
+        runtimes=("eager", "torchscript"),
+        frequency=5,
+        skip_first=1,
+        skip_last=1,
+        compute_significance=True,
+        fancy_print=False,
+    )
+    assert set(out["speedup"]) == {"eager", "torchscript"}
+    assert out["n_total"]["torchscript"] == 3
+    assert out["n_retained"]["torchscript"] == 3
+    assert 0.0 <= out["p_value_mann_whitney"]["torchscript"] <= 1.0
 
 
 def test_public_exports():

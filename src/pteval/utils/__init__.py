@@ -1,3 +1,5 @@
+"""Shared helpers for devices, errors, formatting, handlers, and statistics."""
+
 from __future__ import annotations
 
 from .device import (
@@ -39,8 +41,13 @@ from .handlers import (
     reconstruct_model,
 )
 from .stats import (
+    _holm_bonferroni,  # noqa: F401
+    bootstrap_ci,
     effective_gflops,
     flatten_iter,
+    holm_bonferroni,
+    is_warmup_stable,
+    mann_whitney_u_test,
     mean_confidence_interval,
     remove_outliers,
     tail_ratio,
@@ -89,8 +96,12 @@ __all__ = [
     "metrics_handler",
     # stats
     "flatten_iter",
+    "holm_bonferroni",
     "remove_outliers",
     "mean_confidence_interval",
+    "bootstrap_ci",
+    "is_warmup_stable",
+    "mann_whitney_u_test",
     "welch_t_test",
     "effective_gflops",
     "throughput_per_gb",

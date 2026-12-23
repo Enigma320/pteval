@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -12,17 +13,29 @@ from ..utils import (
     get_model_device,
     input_handler,
     model_handler,
-    mps_available,
     push_to_device,
     tail_ratio,
+    throughput_per_gb,
 )
-from ..utils.device import _make_amp_ctx
+from ..utils.device import _make_amp_ctx, _validate_device
 from .config import auto_update_defaults, tools_cfg
+from .memory import get_gpu_mem_usage
 from .timing import get_inference_time
 
 
-def _resize_batch(data: Any, batch_size: int) -> Any:
-    """Resize the leading dimension of every tensor in a nested structure."""
+def _has_resizable_tensor(data: Any) -> bool:
+    """Return True when ``data`` contains a tensor with at least one dimension."""
+    if isinstance(data, torch.Tensor):
+        return data.ndim >= 1
+    if isinstance(data, Mapping):
+        return any(_has_resizable_tensor(value) for value in data.values())
+    if isinstance(data, (list, tuple)):
+        return any(_has_resizable_tensor(item) for item in data)
+    return False
+
+
+def _resize_batch_impl(data: Any, batch_size: int) -> Any:
+    """Resize tensors recursively without the upfront validation check."""
     if isinstance(data, torch.Tensor):
         if data.ndim == 0:
             return data
@@ -36,23 +49,25 @@ def _resize_batch(data: Any, batch_size: int) -> Any:
         indices = torch.arange(batch_size, device=data.device) % current
         return data.index_select(0, indices)
     if isinstance(data, Mapping):
-        return {key: _resize_batch(value, batch_size) for key, value in data.items()}
+        return {
+            key: _resize_batch_impl(value, batch_size)
+            for key, value in data.items()
+        }
     if isinstance(data, list):
-        return [_resize_batch(item, batch_size) for item in data]
+        return [_resize_batch_impl(item, batch_size) for item in data]
     if isinstance(data, tuple):
-        return tuple(_resize_batch(item, batch_size) for item in data)
+        return tuple(_resize_batch_impl(item, batch_size) for item in data)
     return data
 
 
-def _validate_device(device: Union[str, torch.device]) -> torch.device:
-    device_str = str(device).lower()
-    if device_str.startswith("mps") and not mps_available():
-        raise RuntimeError("MPS is not available on this system.")
-    if device_str.startswith("xpu") and not (hasattr(torch, "xpu") and torch.xpu.is_available()):
-        raise RuntimeError("XPU is not available on this system.")
-    if device_str.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is not available. A CUDA-enabled GPU is required.")
-    return torch.device(device_str)
+def _resize_batch(data: Any, batch_size: int) -> Any:
+    """Resize the leading dimension of every tensor in a nested structure."""
+    if not _has_resizable_tensor(data):
+        raise ValueError(
+            "Inputs must contain at least one tensor with a batch dimension "
+            "(ndim >= 1) so batch sizes can be resized."
+        )
+    return _resize_batch_impl(data, batch_size)
 
 
 def _normalize_models_inputs(
@@ -120,12 +135,13 @@ def get_max_batch_size(
         size, or ``"OutOfMem"`` if even ``min_batch_size`` runs out of memory.
 
     Raises:
-        ValueError: If batch size bounds are invalid, or if ``ignore_oom`` is
-            ``False`` and a probe runs out of memory.
-        RuntimeError: If the selected device is not available, or if a
-            non-OOM error occurs.
+        ValueError: If batch size bounds are invalid, or if the CUDA device
+            index is out of range.
+        RuntimeError: If the selected device is not available, if
+            ``ignore_oom`` is ``False`` and a probe runs out of memory, or if
+            a non-OOM error occurs.
 
-    Example:
+    Examples:
         >>> model = nn.Linear(4, 2)
         >>> get_max_batch_size(
         ...     model, torch.randn(1, 4), max_batch_size=8, fancy_print=False
@@ -152,20 +168,29 @@ def get_max_batch_size(
 
     def fits(target_model: nn.Module, model_input: Any, batch: int) -> bool:
         inp = None
+        out_tensor = None
         try:
-            inp = push_to_device(_resize_batch(model_input, batch), device)
+            inp = push_to_device(_resize_batch(model_input, batch), torch_dev)
             with torch.no_grad(), amp_ctx():
-                _ = target_model(inp)
+                out_tensor = target_model(inp)
+            if dev_is_cuda:
+                torch.cuda.synchronize(torch_dev)
             return True
         except RuntimeError as exc:
             if classify_pt_error(exc) == "OutOfMem":
                 if not ignore_oom:
                     raise
+                # Drop references to both the input and any partial output
+                # before returning memory to the caching allocator.
+                out_tensor = None
+                inp = None
                 if dev_is_cuda:
                     torch.cuda.empty_cache()
                 return False
             raise
         finally:
+            if out_tensor is not None:
+                out_tensor = None
             inp = None
 
     for model_idx, model in norm_models.items():
@@ -175,23 +200,44 @@ def get_max_batch_size(
         result: Union[int, str] = "ERROR"
 
         try:
-            model.to(device)
+            model.to(torch_dev)
             model.eval()
             if not fits(model, model_input, min_batch_size):
                 result = "OutOfMem"
-            elif fits(model, model_input, max_batch_size):
-                result = max_batch_size
             else:
-                low, high = min_batch_size, max_batch_size
-                while low + 1 < high:
-                    mid = (low + high) // 2
-                    if fits(model, model_input, mid):
-                        low = mid
+                # Grow exponentially until the first OOM or the cap, then
+                # binary search in [last_ok, first_oom]. This avoids jumping
+                # to the cap right after the minimum batch size.
+                last_ok = min_batch_size
+                first_oom: Optional[int] = None
+                probe = min_batch_size * 2
+                while probe > last_ok:
+                    candidate = min(probe, max_batch_size)
+                    if candidate <= last_ok:
+                        break
+                    if fits(model, model_input, candidate):
+                        last_ok = candidate
+                        if candidate >= max_batch_size:
+                            break
+                        probe = candidate * 2
                     else:
-                        high = mid
-                result = low
+                        first_oom = candidate
+                        break
+                if last_ok >= max_batch_size:
+                    result = max_batch_size
+                elif first_oom is None:
+                    result = last_ok
+                else:
+                    low, high = last_ok, first_oom
+                    while low + 1 < high:
+                        mid = (low + high) // 2
+                        if fits(model, model_input, mid):
+                            low = mid
+                        else:
+                            high = mid
+                    result = low
         except RuntimeError as exc:
-            if ignore_oom and dev_is_cuda and classify_pt_error(exc) == "OutOfMem":
+            if ignore_oom and classify_pt_error(exc) == "OutOfMem":
                 if dev_is_cuda:
                     torch.cuda.empty_cache()
                 result = "OutOfMem"
@@ -201,8 +247,17 @@ def get_max_batch_size(
             if orig_device is not None:
                 try:
                     model.to(orig_device)
-                except RuntimeError:
-                    model.cpu()
+                except RuntimeError as restore_err:
+                    if classify_pt_error(restore_err) == "OutOfMem":
+                        warnings.warn(
+                            f"Could not restore model '{model_idx}' to "
+                            f"{orig_device} due to CUDA OOM; left on CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        model.cpu()
+                    else:
+                        raise
             model.train(prev_training)
             if dev_is_cuda:
                 torch.cuda.empty_cache()
@@ -227,6 +282,11 @@ def sweep_batch_sizes(
     precision: int = tools_cfg.precision,
     use_amp: bool = False,
     amp_dtype: Optional[torch.dtype] = None,
+    include_peak_gpu_mem: bool = False,
+    adaptive: bool = False,
+    tol: float = 0.01,
+    min_runs: int = 15,
+    max_runs: int = 500,
     fancy_print: bool = tools_cfg.fancy_print,
     **kwargs: Any,
 ) -> Dict[str, List[Dict[str, Any]]]:
@@ -237,8 +297,10 @@ def sweep_batch_sizes(
     ``max_batch_size``. Each point reports latency statistics from
     :func:`get_inference_time`, including percentiles, the 95% confidence
     interval, the tail ratio ``p99 / p50``, and throughput in samples per
-    second. The sweep stops for a model after the first out-of-memory error
-    and records that point with ``status='OutOfMem'``.
+    second. When ``ignore_oom=True``, the sweep stops for a model after the
+    first out-of-memory error and records that point with
+    ``status='OutOfMem'``. With ``ignore_oom=False``, out-of-memory errors
+    raise instead.
 
     Args:
         models (Union[Dict[str, nn.Module], List[nn.Module], nn.Module]):
@@ -264,6 +326,17 @@ def sweep_batch_sizes(
             Defaults to ``False``.
         amp_dtype (Optional[torch.dtype]): Autocast dtype. Defaults to
             ``None``.
+        include_peak_gpu_mem (bool, optional): If ``True`` on CUDA, record
+            ``peak_gpu_mem_bytes`` and ``throughput_per_gb`` for each point.
+            Defaults to ``False``.
+        adaptive (bool, optional): If ``True``, forward adaptive timing to
+            :func:`get_inference_time`. Defaults to ``False``.
+        tol (float, optional): Adaptive relative CI half-width target.
+            Defaults to ``0.01``.
+        min_runs (int, optional): Minimum adaptive steady-state runs. Defaults
+            to ``15``.
+        max_runs (int, optional): Maximum adaptive steady-state runs. Defaults
+            to ``500``.
         fancy_print (bool, optional): If ``True``, print a summary table.
             Defaults to ``tools_cfg.fancy_print``.
         **kwargs (Any): Extra options filled by ``@auto_update_defaults``.
@@ -272,16 +345,21 @@ def sweep_batch_sizes(
         Dict[str, List[Dict[str, Any]]]: Model name to a list of points. Each
         ``status='ok'`` point has ``batch_size``, ``latency_ms``, ``std_ms``,
         ``ci95_low_ms``, ``ci95_high_ms``, ``p50_ms``, ``p95_ms``,
-        ``p99_ms``, ``tail_ratio``, and ``throughput_samples_per_s``. An OOM
-        point has ``batch_size``, ``status='OutOfMem'``, and ``None`` values.
+        ``p99_ms``, ``tail_ratio``, and ``throughput_samples_per_s``. On CUDA
+        with ``include_peak_gpu_mem=True``, each point also has
+        ``peak_gpu_mem_bytes`` (raw bytes or ``None``) and
+        ``throughput_per_gb`` (samples per second per decimal GB, SI
+        ``1e9`` bytes, or ``None``). An OOM point has ``batch_size``,
+        ``status='OutOfMem'``, and ``None`` values.
 
     Raises:
         ValueError: If ``batch_sizes`` is empty or has a non-positive value,
             if ``max_batch_size`` is not positive, or if timing arguments are
             invalid.
-        RuntimeError: If the selected device is not available.
+        RuntimeError: If the selected device is not available, or if
+            ``ignore_oom`` is ``False`` and a point runs out of memory.
 
-    Example:
+    Examples:
         >>> model = nn.Linear(4, 2)
         >>> points = sweep_batch_sizes(
         ...     model, torch.randn(1, 4), batch_sizes=[1, 2],
@@ -320,7 +398,7 @@ def sweep_batch_sizes(
     }
     call_kwargs["handle_args"] = False
     call_kwargs["auto_unpacking"] = False
-    call_kwargs["ignore_oom"] = True
+    call_kwargs["ignore_oom"] = kwargs.get("ignore_oom", tools_cfg.ignore_oom)
 
     result: Dict[str, List[Dict[str, Any]]] = {}
     for model_idx, model in norm_models.items():
@@ -340,25 +418,54 @@ def sweep_batch_sizes(
                 include_percentiles=True,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
+                adaptive=adaptive,
+                tol=tol,
+                min_runs=min_runs,
+                max_runs=max_runs,
                 **call_kwargs,
             )
             value = measured[model_idx]
             if isinstance(value, dict):
                 mean = value["mean"]
                 throughput = batch * 1000.0 / mean if mean > 0 else float("inf")
+                peak_gpu_mem_bytes: Optional[int] = None
+                if include_peak_gpu_mem and torch.device(device).type == "cuda":
+                    try:
+                        mem_values = get_gpu_mem_usage(
+                            {model_idx: model},
+                            {model_idx: resized},
+                            fancy_print=False,
+                            device=device,
+                            peak=True,
+                            use_amp=use_amp,
+                            amp_dtype=amp_dtype,
+                            handle_args=False,
+                            auto_unpacking=False,
+                            ignore_oom=True,
+                        )
+                        mem_value = mem_values.get(model_idx)
+                        if isinstance(mem_value, int) and not isinstance(mem_value, bool):
+                            peak_gpu_mem_bytes = mem_value
+                    except Exception:
+                        peak_gpu_mem_bytes = None
+                per_gb: Optional[float] = None
+                if peak_gpu_mem_bytes is not None and peak_gpu_mem_bytes > 0:
+                    per_gb = throughput_per_gb(throughput, peak_gpu_mem_bytes)
                 points.append(
                     {
                         "batch_size": batch,
                         "status": "ok",
                         "latency_ms": mean,
                         "std_ms": value["std"],
-                        "ci95_low_ms": value.get("ci95_low"),
-                        "ci95_high_ms": value.get("ci95_high"),
+                        "ci95_low_ms": value.get("ci95_low", value.get("ci_low_ms")),
+                        "ci95_high_ms": value.get("ci95_high", value.get("ci_high_ms")),
                         "p50_ms": value["p50"],
                         "p95_ms": value["p95"],
                         "p99_ms": value["p99"],
                         "tail_ratio": tail_ratio(value["p99"], value["p50"]),
                         "throughput_samples_per_s": throughput,
+                        "peak_gpu_mem_bytes": peak_gpu_mem_bytes,
+                        "throughput_per_gb": per_gb,
                     }
                 )
             else:
@@ -375,6 +482,8 @@ def sweep_batch_sizes(
                         "p99_ms": None,
                         "tail_ratio": None,
                         "throughput_samples_per_s": None,
+                        "peak_gpu_mem_bytes": None,
+                        "throughput_per_gb": None,
                     }
                 )
                 if value == "OutOfMem":

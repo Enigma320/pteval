@@ -26,6 +26,12 @@ def test_export_table_formats_and_file(tmp_path):
     assert r"m\_1 & 55 & 0.1$\pm$0.01 \\" in tex
     assert r"\end{tabular}" in tex
 
+    booktabs = export_table(result, export_format="latex", booktabs=True)
+    assert r"\toprule" in booktabs
+    assert r"\midrule" in booktabs
+    assert r"\bottomrule" in booktabs
+    assert r"\hline" not in booktabs
+
     out_file = tmp_path / "table.md"
     export_table(result, export_format="md", path=str(out_file))
     assert out_file.read_text(encoding="utf-8") == md

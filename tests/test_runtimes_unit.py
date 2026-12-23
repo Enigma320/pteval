@@ -19,14 +19,17 @@ from pteval.tools.runtimes import (
     compare_runtimes,
     get_output_drift,
 )
+from pteval.tools.scaling import get_max_batch_size
+from pteval.utils import holm_bonferroni
 
 
 class _FakeSession:
     instances = []
 
-    def __init__(self, path, providers=None):
+    def __init__(self, path, providers=None, provider_options=None):
         self.path = path
         self.providers = list(providers or [])
+        self.provider_options = provider_options
         self.run_inputs = []
         _FakeSession.instances.append(self)
 
@@ -91,12 +94,20 @@ def test_forward_io_binding_binds_static_cuda_output_without_cpu_copy(tmp_path):
             self.inputs = []
             self.output = None
             self.copied = False
+            self.synchronized_inputs = 0
+            self.synchronized_outputs = 0
 
         def bind_input(self, **kwargs):
             self.inputs.append(kwargs)
 
         def bind_output(self, **kwargs):
             self.output = kwargs
+
+        def synchronize_inputs(self):
+            self.synchronized_inputs += 1
+
+        def synchronize_outputs(self):
+            self.synchronized_outputs += 1
 
         def copy_outputs_to_cpu(self):
             self.copied = True
@@ -105,9 +116,10 @@ def test_forward_io_binding_binds_static_cuda_output_without_cpu_copy(tmp_path):
     class _StaticSession:
         last = None
 
-        def __init__(self, path, providers=None):
+        def __init__(self, path, providers=None, provider_options=None):
             self.binding = _RecordingIOBinding()
             self.ran = False
+            self.provider_options = provider_options
             _StaticSession.last = self
 
         def get_inputs(self):
@@ -140,6 +152,8 @@ def test_forward_io_binding_binds_static_cuda_output_without_cpu_copy(tmp_path):
     binding = session.binding
     assert session.ran is True
     assert binding.copied is False
+    assert binding.synchronized_inputs == 1
+    assert binding.synchronized_outputs == 1
     assert binding.inputs[0]["device_type"] == "cuda"
     assert binding.inputs[0]["buffer_ptr"] == x.data_ptr()
     assert binding.output["device_type"] == "cuda"
@@ -235,6 +249,63 @@ def test_get_output_drift_identical_perturbed_and_containers():
     assert obj_drift["copy"]["top1_match"] == 1.0
 
 
+class _RestoreErrorModel(nn.Module):
+    def __init__(self, message):
+        super().__init__()
+        self.lin = nn.Linear(4, 2)
+        self.message = message
+        self.to_calls = 0
+
+    def forward(self, x):
+        return self.lin(x)
+
+    def to(self, *args, **kwargs):
+        self.to_calls += 1
+        if self.to_calls >= 2:
+            raise RuntimeError(self.message)
+        return super().to(*args, **kwargs)
+
+
+def test_get_output_drift_restore_oom_warns_and_non_oom_reraises():
+    x = torch.randn(2, 4)
+    ref = _RestoreErrorModel("CUDA out of memory. Tried to allocate 1 GiB")
+    with pytest.warns(RuntimeWarning, match="CUDA OOM"):
+        drift = get_output_drift(ref, {"copy": nn.Linear(4, 2)}, x)
+    assert "copy" in drift
+    assert ref.to_calls == 2
+
+    bad = _RestoreErrorModel("restore failed for another reason")
+    with pytest.raises(RuntimeError, match="restore failed"):
+        get_output_drift(bad, {"copy": nn.Linear(4, 2)}, x)
+
+
+def test_get_max_batch_size_restore_oom_warns_and_non_oom_reraises():
+    x = torch.randn(2, 4)
+    model = _RestoreErrorModel("CUDA out of memory. Tried to allocate 1 GiB")
+    with pytest.warns(RuntimeWarning, match="CUDA OOM"):
+        out = get_max_batch_size(
+            model,
+            x,
+            device="cpu",
+            min_batch_size=1,
+            max_batch_size=4,
+            fancy_print=False,
+        )
+    assert out == {"model_1": 4}
+    assert model.to_calls == 2
+
+    bad = _RestoreErrorModel("restore failed for another reason")
+    with pytest.raises(RuntimeError, match="restore failed"):
+        get_max_batch_size(
+            bad,
+            x,
+            device="cpu",
+            min_batch_size=1,
+            max_batch_size=4,
+            fancy_print=False,
+        )
+
+
 class _SlowFirstCompiled(nn.Module):
     def __init__(self, inner):
         super().__init__()
@@ -301,6 +372,144 @@ def test_compare_runtimes_overhead_breakeven_and_offload_forwarding():
     assert out["cosine_sim"]["compile"] == pytest.approx(1.0, abs=1e-6)
 
 
+def test_compare_runtimes_setup_overhead_for_torchscript_and_onnx():
+    model = nn.Linear(4, 2)
+    x = torch.randn(3, 4)
+
+    def fake_build(*args, **kwargs):
+        setup_out = kwargs.get("setup_times_out")
+        if setup_out is not None:
+            setup_out.update(
+                {"eager": 1.0, "torchscript": 20.0, "onnx": 50.0}
+            )
+        return {"eager": model, "torchscript": model, "onnx": model}
+
+    raw = {
+        "inf_cpu": {
+            "eager": {"mean": 10.0, "std": 0.1, "p50": 10.0},
+            "torchscript": {"mean": 8.0, "std": 0.1, "p50": 8.0},
+            "onnx": {"mean": 4.0, "std": 0.1, "p50": 4.0},
+        },
+        "size": {"eager": 256, "torchscript": 256, "onnx": 256},
+    }
+
+    with patch(
+        "pteval.tools.runtimes.build_runtime_variants", side_effect=fake_build
+    ), patch(
+        "pteval.integrated_evaluation.evaluate_models", return_value=raw
+    ):
+        out = compare_runtimes(
+            model,
+            x,
+            runtimes=("eager", "torchscript", "onnx"),
+            device="cpu",
+            frequency=5,
+            skip_first=1,
+            skip_last=1,
+            fancy_print=False,
+        )
+
+    assert out["compile_overhead_ms"]["eager"] is None
+    assert out["compile_overhead_ms"]["torchscript"] == pytest.approx(20.0)
+    onnx_overhead = out["compile_overhead_ms"]["onnx"]
+    assert onnx_overhead is not None and onnx_overhead > 0.0
+    assert out["breakeven_runs"]["torchscript"] == 10
+    assert out["breakeven_runs"]["onnx"] == math.ceil(onnx_overhead / (10.0 - 4.0))
+
+
+def test_compare_runtimes_cold_run_oom_keeps_overhead_none():
+    model = nn.Linear(4, 2)
+    x = torch.randn(2, 4)
+
+    class _ColdOOM(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, *args, **kwargs):
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2 GiB")
+
+    def compile_fn(mod, mode="default", backend="inductor"):
+        return _ColdOOM(mod)
+
+    with patch("torch.compile", side_effect=compile_fn), patch(
+        "pteval.integrated_evaluation.evaluate_models",
+        return_value=_fake_raw_results(),
+    ):
+        with pytest.warns(RuntimeWarning, match="setup overhead"):
+            out = compare_runtimes(
+                model,
+                x,
+                runtimes=("eager", "compile"),
+                device="cpu",
+                frequency=5,
+                skip_first=1,
+                skip_last=1,
+                ignore_oom=True,
+                fancy_print=False,
+            )
+    assert out["compile_overhead_ms"]["compile"] is None
+    assert out["breakeven_runs"]["compile"] is None
+
+
+def test_compare_runtimes_significance_holm_bonferroni_adjustment():
+    model = nn.Linear(4, 2)
+    x = torch.randn(2, 4)
+    raw_runs = {
+        "eager": [10.0, 10.1, 9.9, 10.0, 10.05],
+        "compile": [4.0, 4.1, 3.9, 4.0, 4.05],
+        "amp": [10.0, 10.02, 9.98, 10.01, 9.99],
+    }
+    raw = {
+        "inf_cpu": {
+            "eager": {"mean": 10.0, "std": 0.1, "p50": 10.0},
+            "compile": {"mean": 4.0, "std": 0.1, "p50": 4.0},
+            "amp": {"mean": 10.0, "std": 0.1, "p50": 10.0},
+        },
+        "size": {"eager": 256, "compile": 256, "amp": 256},
+    }
+
+    def fake_evaluate(*args, **kwargs):
+        runs_out = kwargs.get("latency_runs_out")
+        if runs_out is not None:
+            runs_out.update(raw_runs)
+        return raw
+
+    with patch("torch.compile", side_effect=_fake_compile_factory()), patch(
+        "pteval.integrated_evaluation.evaluate_models",
+        side_effect=fake_evaluate,
+    ):
+        out = compare_runtimes(
+            model,
+            x,
+            runtimes=("eager", "compile", "amp"),
+            frequency=5,
+            skip_first=1,
+            skip_last=1,
+            compute_significance=True,
+            fancy_print=False,
+        )
+    compared = ["compile", "amp"]
+    expected = holm_bonferroni([out["p_value"][name] for name in compared])
+    expected_mw = holm_bonferroni(
+        [out["p_value_mann_whitney"][name] for name in compared]
+    )
+    assert out["p_value_adj"]["eager"] == 1.0
+    assert out["significant_adj"]["eager"] is False
+    assert out["p_value_mann_whitney_adj"]["eager"] == 1.0
+    assert out["significant_mann_whitney_adj"]["eager"] is False
+    for name, p_adj, p_mw_adj in zip(compared, expected, expected_mw):
+        assert out["p_value_adj"][name] == pytest.approx(p_adj)
+        assert out["significant_adj"][name] is bool(p_adj < 0.05)
+        assert out["p_value_mann_whitney_adj"][name] == pytest.approx(p_mw_adj)
+        assert out["significant_mann_whitney_adj"][name] is bool(p_mw_adj < 0.05)
+        assert out["p_value_adj"][name] >= out["p_value"][name]
+        assert out["p_value_mann_whitney_adj"][name] >= out["p_value_mann_whitney"][name]
+    assert out["p_value_adj"]["compile"] == pytest.approx(
+        min(1.0, 2.0 * out["p_value"]["compile"])
+    )
+
+
 def test_compare_runtimes_significance_and_z_scores_forwarding():
     model = nn.Linear(4, 2)
     x = torch.randn(3, 4)
@@ -308,12 +517,17 @@ def test_compare_runtimes_significance_and_z_scores_forwarding():
         "eager": [10.0, 10.1, 9.9, 10.0, 10.05],
         "compile": [4.0, 4.1, 3.9, 4.0, 4.05],
     }
+
+    def fake_evaluate(*args, **kwargs):
+        runs_out = kwargs.get("latency_runs_out")
+        if runs_out is not None:
+            runs_out.update(raw_runs)
+        return _fake_raw_results()
+
     with patch("torch.compile", side_effect=_fake_compile_factory()), patch(
         "pteval.integrated_evaluation.evaluate_models",
-        return_value=_fake_raw_results(),
-    ) as eval_mock, patch(
-        "pteval.tools.runtimes.get_inference_time", return_value=raw_runs
-    ) as time_mock:
+        side_effect=fake_evaluate,
+    ) as eval_mock:
         out = compare_runtimes(
             model,
             x,
@@ -325,13 +539,18 @@ def test_compare_runtimes_significance_and_z_scores_forwarding():
             compute_significance=True,
             fancy_print=False,
         )
+    assert eval_mock.call_count == 1
     assert eval_mock.call_args.kwargs["z_scores_t"] == 4.0
-    assert time_mock.call_args.kwargs["z_scores_t"] == float("inf")
-    assert time_mock.call_args.kwargs["return_raw_nums"] is True
+    assert eval_mock.call_args.kwargs["latency_runs_out"] is not None
+    assert eval_mock.call_args.kwargs["latency_counts_out"] is not None
     assert out["p_value"]["eager"] == 1.0
     assert out["significant"]["eager"] is False
     assert 0.0 <= out["p_value"]["compile"] < 0.05
     assert out["significant"]["compile"] is True
+    assert out["p_value_mann_whitney"]["eager"] == 1.0
+    assert out["significant_mann_whitney"]["eager"] is False
+    assert 0.0 <= out["p_value_mann_whitney"]["compile"] < 0.05
+    assert out["significant_mann_whitney"]["compile"] is True
 
 
 @pytest.mark.parametrize(

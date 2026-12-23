@@ -6,6 +6,7 @@ Author: Mahdi Amjadi Kolour. Repository: https://github.com/Enigma320/pteval
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Optional, Union
 
@@ -61,6 +62,7 @@ def evaluate_models(
     export_format:          Optional[str] = None,
     export_path:            Optional[str] = None,
     peak_gpu_mem:           bool = False,
+    reserved_gpu_mem:       bool = False,
     trainable_only:         bool = True,
     z_scores_t:             float = 2.5,
     include_throughput:     bool = False,
@@ -70,11 +72,20 @@ def evaluate_models(
     offload_per_iter:       Optional[bool] = None,
     include_buffers:        bool = True,
     fancy_print:            bool = True,
+    latency_runs_out:       Optional[Dict[str, List[float]]] = None,
+    latency_counts_out:     Optional[Dict[str, Dict[str, int]]] = None,
+    adaptive_inference:     bool = False,
+    adaptive_tol:           float = 0.01,
+    adaptive_min_runs:      int = 15,
+    adaptive_max_runs:      int = 500,
+    adaptive_warmup_window: int = 5,
+    adaptive_min_warmup:    int = 5,
+    adaptive_max_warmup:    int = 50,
+    adaptive_meta_out:      Optional[Dict[str, Dict[str, Any]]] = None,
+    booktabs:               bool = False,
     ) -> Dict[str, Dict[str, Any]]:
 
-    r"""
-
-    Evaluates PyTorch neural networks for given model(s) and input(s).
+    r"""Evaluate PyTorch neural networks for the given model(s) and input(s).
 
 
     Note:
@@ -90,6 +101,11 @@ def evaluate_models(
 
             pip install calflops
             pip install thop
+
+        On the other hand, ``'flops'`` uses ``calflops`` when it is installed
+        and otherwise uses PyTorch >= 2.1's native
+        ``torch.utils.flop_counter.FlopCounterMode``. MACs always need
+        ``calflops`` or ``thop``.
 
     Args:
         models (Union[Dict[str, nn.Module], List[nn.Module], nn.Module]):
@@ -109,11 +125,14 @@ def evaluate_models(
 
             - ``'num_par'``: Total number of learnable parameters
             - ``'inf_cpu'``: Inference time on CPU
-            - ``'inf_gpu'``: Inference time on GPU (requires CUDA & GPU)
+            - ``'inf_gpu'``: Inference time on an accelerator device
+              (CUDA, MPS, or XPU)
             - ``'gpu_mem'``: CUDA GPU memory usage during inference in bytes
               (requires CUDA & GPU; scaled with IEC binary units)
             - ``'macs'``: Total number of estimated MACs (requires ``calflops`` or ``thop``)
-            - ``'flops'``: Total number of estimated FLOPs (requires ``calflops``)
+            - ``'flops'``: Total number of estimated FLOPs. Uses ``calflops``
+              when installed, or PyTorch >= 2.1's native ``FlopCounterMode``
+              otherwise
             - ``'size'``: Estimated model storage size in bytes (scaled with
               IEC binary units)
             - ``'throughput'``, ``'throughput_cpu'``, ``'throughput_gpu'``: Throughput
@@ -147,11 +166,13 @@ def evaluate_models(
             pass step in GPU memory usage estimation (``'gpu_mem'`` metric).
             Defaults to ``True``.
         smart_units_format (bool, optional): Whether to automatically convert
-            values into proper units (e.g., MB, GB, and K, M, B and ns, µs, ms).
-            Byte values (``'size'`` and ``'gpu_mem'``) use IEC binary units
-            (powers of 1024: KiB, MiB, GiB, TiB). The derived
-            ``'throughput_per_gb_vram'`` metric keeps decimal GB (SI, ``1e9``
-            bytes) and is labeled ``GB, SI``. Defaults to ``True``.
+            values into proper units. Byte values (``'size'`` and
+            ``'gpu_mem'``) use IEC binary units (powers of 1024: ``KiB``,
+            ``MiB``, ``GiB``, ``TiB``). Counts use ``K``, ``M``, and ``B``;
+            times use ``ns``, ``µs``, ``ms``, ``s``, ``m``, and ``h``. The
+            derived ``'throughput_per_gb_vram'`` metric keeps decimal GB
+            (SI, ``1e9`` bytes) and is labeled ``GB, SI``. Defaults to
+            ``True``.
         precision (int, optional): Floating point precision for printed values.
             Defaults to ``3``.
         inputs_auto_unpacking (bool, optional): Mostly used for transformer
@@ -177,6 +198,8 @@ def evaluate_models(
             ``None``, the exported table is printed. Defaults to ``None``.
         peak_gpu_mem (bool, optional): If ``True``, passes ``peak=True`` to
             ``get_gpu_mem_usage``. Defaults to ``False``.
+        reserved_gpu_mem (bool, optional): If ``True``, passes
+            ``reserved=True`` to ``get_gpu_mem_usage``. Defaults to ``False``.
         trainable_only (bool, optional): Passed to ``get_count_par``. If
             ``False``, includes frozen parameters. Defaults to ``True``.
         z_scores_t (float, optional): Z-score threshold for outlier removal in
@@ -195,6 +218,38 @@ def evaluate_models(
             Defaults to ``False``.
         return_raw (bool, optional): If ``True``, returns unscaled raw values
             instead of scaled display values. Defaults to ``False``.
+        latency_runs_out (Dict[str, List[float]], optional): If given, fill
+            this dictionary with the post-warmup raw latency runs for each
+            model. The runs come from the same timing pass as the summary
+            values. This is used by
+            :func:`pteval.tools.compare_runtimes` to compute significance
+            without a second timing loop. Only valid when latency is timed
+            on one device. Defaults to ``None``.
+        latency_counts_out (Dict[str, Dict[str, int]], optional): If given,
+            fill this dictionary for each model with ``n_total`` and
+            ``n_retained`` latency sample counts from the same timing pass.
+            Only valid when latency is timed on one device. Defaults to
+            ``None``.
+        adaptive_inference (bool, optional): If ``True``, use adaptive online
+            warmup detection and bootstrap early stopping for latency timing.
+            Defaults to ``False``.
+        adaptive_tol (float, optional): Target relative bootstrap CI
+            half-width for adaptive latency timing. Defaults to ``0.01``.
+        adaptive_min_runs (int, optional): Minimum steady-state runs for
+            adaptive latency timing. Defaults to ``15``.
+        adaptive_max_runs (int, optional): Maximum steady-state runs for
+            adaptive latency timing. Defaults to ``500``.
+        adaptive_warmup_window (int, optional): Warmup stationarity window.
+            Defaults to ``5``.
+        adaptive_min_warmup (int, optional): Minimum adaptive warmup runs.
+            Defaults to ``5``.
+        adaptive_max_warmup (int, optional): Maximum adaptive warmup runs.
+            Defaults to ``50``.
+        booktabs (bool, optional): If ``True`` and exporting LaTeX, use
+            booktabs rules. Defaults to ``False``.
+        adaptive_meta_out (Dict[str, Dict[str, Any]], optional): If given and
+            ``adaptive_inference=True``, fill this dictionary with per-model
+            adaptive timing metadata. Defaults to ``None``.
         offload_per_iter (bool, optional): Forwarded to
             :func:`get_inference_time` for ``inf_cpu``, ``inf_gpu``, and
             throughput measurements. If ``None``, models are offloaded to CPU
@@ -212,13 +267,35 @@ def evaluate_models(
 
     Raises:
         ValueError: If required inputs are missing, no valid models or metrics
-            remain, or ``export_format`` is not supported.
+            remain, ``export_format`` is not supported, or
+            ``latency_runs_out``/``latency_counts_out`` is given for a
+            multi-device latency evaluation.
 
     See Also:
         :mod:`pteval.tools`: Tool functions used by this function.
+
+    Examples:
+        >>> model = nn.Linear(4, 2)
+        >>> x = torch.randn(2, 4)
+        >>> result = evaluate_models(
+        ...     model, inputs=x, metrics=["num_par", "size"],
+        ...     devices="cpu", smart_units_format=False, fancy_print=False,
+        ... )
+        >>> result["num_par"]["model_1"]
+        10
+        >>> "size" in result
+        True
     """
     if export_format is not None:
         export_format = normalize_export_format(export_format)
+    if export_format is not None and export_path is None and not fancy_print:
+        warnings.warn(
+            "export_format is set but export_path is None and fancy_print "
+            "is False, so the exported table is discarded. Provide "
+            "export_path or call export_table() directly.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     full_result: Dict[str, Dict[str, Any]] = {}
     raw_result: Dict[str, Dict[str, Any]] = {}
@@ -264,6 +341,37 @@ def evaluate_models(
         d for d in resolved_devices if ("cuda" in d or d == "mps" or "xpu" in d)
     ]
     _has_multiple_gpu = len(_gpu_devs) > 1
+
+    latency_devices = set()
+    if "inf_cpu" in resolved_metrics:
+        latency_devices.add("cpu")
+    if "inf_gpu" in resolved_metrics:
+        latency_devices.update(_gpu_devs)
+    if "throughput_cpu" in resolved_metrics:
+        latency_devices.add("cpu")
+    if "throughput_gpu" in resolved_metrics:
+        latency_devices.update(_gpu_devs)
+    if "throughput" in resolved_metrics:
+        if "cpu" in resolved_devices:
+            latency_devices.add("cpu")
+        latency_devices.update(_gpu_devs)
+    if include_throughput:
+        if "cpu" in resolved_devices:
+            latency_devices.add("cpu")
+        latency_devices.update(_gpu_devs)
+    if (
+        (
+            latency_runs_out is not None
+            or latency_counts_out is not None
+            or adaptive_meta_out is not None
+        )
+        and len(latency_devices) > 1
+    ):
+        raise ValueError(
+            "Single-device output collectors (latency_runs_out, "
+            "latency_counts_out, adaptive_meta_out) only support latency "
+            f"timing on one device, got devices: {sorted(latency_devices)}."
+        )
 
     _ln = tb_cell_width
     _lns = max([len(str(model_name)) for model_name in models.keys()])
@@ -402,7 +510,16 @@ def evaluate_models(
                 models, models_inp, "cpu", False, frequency_inference,
                 skip_first_inference, skip_last_inference, precision,
                 z_scores_t=z_scores_t, include_percentiles=include_percentiles,
-                offload_per_iter=offload_per_iter,
+                offload_per_iter=offload_per_iter, latency_runs_out=latency_runs_out,
+                latency_counts_out=latency_counts_out,
+                adaptive=adaptive_inference,
+                tol=adaptive_tol,
+                min_runs=adaptive_min_runs,
+                max_runs=adaptive_max_runs,
+                warmup_window=adaptive_warmup_window,
+                min_warmup=adaptive_min_warmup,
+                max_warmup=adaptive_max_warmup,
+                adaptive_meta_out=adaptive_meta_out,
                 use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
             )
             div, symbol = (1, 'ms')
@@ -420,7 +537,16 @@ def evaluate_models(
                         models, models_inp, dev, False, frequency_inference,
                         skip_first_inference, skip_last_inference, precision,
                         z_scores_t=z_scores_t, include_percentiles=include_percentiles,
-                        offload_per_iter=offload_per_iter,
+                        offload_per_iter=offload_per_iter, latency_runs_out=latency_runs_out,
+                        latency_counts_out=latency_counts_out,
+                        adaptive=adaptive_inference,
+                        tol=adaptive_tol,
+                        min_runs=adaptive_min_runs,
+                        max_runs=adaptive_max_runs,
+                        warmup_window=adaptive_warmup_window,
+                        min_warmup=adaptive_min_warmup,
+                        max_warmup=adaptive_max_warmup,
+                        adaptive_meta_out=adaptive_meta_out,
                         use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
                     )
                     per_dev.append((key, values))
@@ -436,7 +562,16 @@ def evaluate_models(
                     models, models_inp, _gpu_devs[0], False,
                     frequency_inference, skip_first_inference, skip_last_inference, precision,
                     z_scores_t=z_scores_t, include_percentiles=include_percentiles,
-                    offload_per_iter=offload_per_iter,
+                    offload_per_iter=offload_per_iter, latency_runs_out=latency_runs_out,
+                    latency_counts_out=latency_counts_out,
+                    adaptive=adaptive_inference,
+                    tol=adaptive_tol,
+                    min_runs=adaptive_min_runs,
+                    max_runs=adaptive_max_runs,
+                    warmup_window=adaptive_warmup_window,
+                    min_warmup=adaptive_min_warmup,
+                    max_warmup=adaptive_max_warmup,
+                    adaptive_meta_out=adaptive_meta_out,
                     use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
                 )
                 div, symbol = (1, 'ms')
@@ -454,7 +589,8 @@ def evaluate_models(
                     key = 'gpu_mem[' + dev + ']'
                     values = get_gpu_mem_usage(
                         models, mem_inputs, fancy_print=False, device=dev,
-                        peak=peak_gpu_mem, use_amp=use_amp, amp_dtype=amp_dtype,
+                        peak=peak_gpu_mem, reserved=reserved_gpu_mem,
+                        use_amp=use_amp, amp_dtype=amp_dtype,
                         **_tool_kwargs,
                     )
                     per_dev.append((key, values))
@@ -469,7 +605,8 @@ def evaluate_models(
             else:
                 values = get_gpu_mem_usage(
                     models, mem_inputs, fancy_print=False, device=_cuda_devs[0],
-                    peak=peak_gpu_mem, use_amp=use_amp, amp_dtype=amp_dtype,
+                    peak=peak_gpu_mem, reserved=reserved_gpu_mem,
+                    use_amp=use_amp, amp_dtype=amp_dtype,
                     **_tool_kwargs,
                 )
                 if smart_units_format:
@@ -544,7 +681,16 @@ def evaluate_models(
                 models, models_inp, "cpu", False, frequency_inference,
                 skip_first_inference, skip_last_inference, precision,
                 z_scores_t=z_scores_t, include_percentiles=include_percentiles,
-                offload_per_iter=offload_per_iter,
+                offload_per_iter=offload_per_iter, latency_runs_out=latency_runs_out,
+                latency_counts_out=latency_counts_out,
+                adaptive=adaptive_inference,
+                tol=adaptive_tol,
+                min_runs=adaptive_min_runs,
+                max_runs=adaptive_max_runs,
+                warmup_window=adaptive_warmup_window,
+                min_warmup=adaptive_min_warmup,
+                max_warmup=adaptive_max_warmup,
+                adaptive_meta_out=adaptive_meta_out,
                 use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
             )
             latency_raw['inf_cpu'] = values
@@ -557,7 +703,16 @@ def evaluate_models(
                     models, models_inp, dev, False, frequency_inference,
                     skip_first_inference, skip_last_inference, precision,
                     z_scores_t=z_scores_t, include_percentiles=include_percentiles,
-                    offload_per_iter=offload_per_iter,
+                    offload_per_iter=offload_per_iter, latency_runs_out=latency_runs_out,
+                    latency_counts_out=latency_counts_out,
+                    adaptive=adaptive_inference,
+                    tol=adaptive_tol,
+                    min_runs=adaptive_min_runs,
+                    max_runs=adaptive_max_runs,
+                    warmup_window=adaptive_warmup_window,
+                    min_warmup=adaptive_min_warmup,
+                    max_warmup=adaptive_max_warmup,
+                    adaptive_meta_out=adaptive_meta_out,
                     use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
                 )
                 latency_raw[latency_key] = values
@@ -595,30 +750,40 @@ def evaluate_models(
         latency_values = raw_result[lat_key]
         derived: Dict[str, Any] = {}
         for model_name, flops_value in flops_values.items():
-            latency_mean = _mean_from_latency(latency_values.get(model_name))
+            raw_latency = latency_values.get(model_name)
+            latency_mean = _mean_from_latency(raw_latency)
             if (
                 isinstance(flops_value, (int, float))
                 and not isinstance(flops_value, bool)
                 and flops_value >= 0
                 and latency_mean is not None
-                and latency_mean > 0
+                and latency_mean >= 0
             ):
-                derived[model_name] = effective_gflops(float(flops_value), latency_mean)
+                derived[model_name] = effective_gflops(
+                    float(flops_value), latency_mean
+                )
             elif isinstance(flops_value, str):
                 derived[model_name] = flops_value
+            elif isinstance(raw_latency, str):
+                derived[model_name] = raw_latency
             else:
-                derived[model_name] = latency_values.get(model_name)
+                derived[model_name] = None
         _store_derived("effective_gflops", derived, "effective_gflops(GFLOP/s)")
 
-    tp_keys = [
-        k for k in raw_result
-        if k == "throughput_gpu" or k == "throughput" or k == "throughput_cpu"
-        or k.startswith("throughput_gpu[")
-    ]
-    mem_keys = [k for k in raw_result if k == "gpu_mem" or k.startswith("gpu_mem[")]
-    if tp_keys and mem_keys:
-        tp_key = next((k for k in tp_keys if k.startswith("throughput_gpu")), tp_keys[0])
-        mem_key = "gpu_mem" if "gpu_mem" in mem_keys else mem_keys[0]
+    tp_key: Optional[str] = None
+    mem_key: Optional[str] = None
+    if "throughput_gpu" in raw_result and "gpu_mem" in raw_result:
+        tp_key, mem_key = "throughput_gpu", "gpu_mem"
+    else:
+        for candidate_key in raw_result:
+            if not candidate_key.startswith("throughput_gpu["):
+                continue
+            dev = candidate_key[len("throughput_gpu["):-1]
+            matched_mem_key = "gpu_mem[" + dev + "]"
+            if matched_mem_key in raw_result:
+                tp_key, mem_key = candidate_key, matched_mem_key
+                break
+    if tp_key is not None and mem_key is not None:
         tp_values = raw_result[tp_key]
         mem_values = raw_result[mem_key]
         derived = {}
@@ -630,13 +795,22 @@ def evaluate_models(
                 and tp_value >= 0
                 and isinstance(mem_value, (int, float))
                 and not isinstance(mem_value, bool)
-                and mem_value > 0
+                and mem_value >= 0
             ):
-                derived[model_name] = throughput_per_gb(float(tp_value), float(mem_value))
+                if mem_value > 0:
+                    derived[model_name] = throughput_per_gb(
+                        float(tp_value), float(mem_value)
+                    )
+                elif tp_value > 0:
+                    derived[model_name] = float("inf")
+                else:
+                    derived[model_name] = 0.0
             elif isinstance(tp_value, str):
                 derived[model_name] = tp_value
-            else:
+            elif isinstance(mem_value, str):
                 derived[model_name] = mem_value
+            else:
+                derived[model_name] = None
         _store_derived(
             "throughput_per_gb_vram", derived,
             "throughput_per_gb_vram(samples/s/GB, SI)",
@@ -684,9 +858,9 @@ def evaluate_models(
                 device=env_device,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
-                frequency=frequency_inference,
-                skip_first=skip_first_inference,
-                skip_last=skip_last_inference,
+                frequency=None if adaptive_inference else frequency_inference,
+                skip_first=None if adaptive_inference else skip_first_inference,
+                skip_last=None if adaptive_inference else skip_last_inference,
             )
         exported = export_table(
             full_result,
@@ -695,6 +869,7 @@ def evaluate_models(
             export_path,
             headers=export_headers,
             metadata=metadata,
+            booktabs=booktabs,
         )
         if export_path is None and fancy_print:
             print()

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import math
 import os
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple, Union
+from collections.abc import Mapping
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -29,34 +31,95 @@ class cprint():
         return "\033[{}m{}\033[00m".format(code, text)
 
     @classmethod
-    def info(cls, string: str):
+    def info(cls, string: str) -> None:
+        r"""Print an informational message.
+
+        Args:
+            string (str): Message text.
+
+        Returns:
+            None: This method does not return a value.
+
+        Examples:
+            >>> cprint.info("started")
+            ->[INFO]: started
+        """
         print(cls._style("1", "->[INFO]: {}".format(string)))
 
     @classmethod
-    def warning(cls, string: str):
+    def warning(cls, string: str) -> None:
+        r"""Print a warning message.
+
+        Args:
+            string (str): Message text.
+
+        Returns:
+            None: This method does not return a value.
+
+        Examples:
+            >>> cprint.warning("slow path")
+            pteval->[WARNING]: slow path
+        """
         print(cls._style("33", "pteval->[WARNING]: {}".format(string)))
 
     @classmethod
-    def error(cls, string: str):
+    def error(cls, string: str) -> None:
+        r"""Print an error message.
+
+        Args:
+            string (str): Message text.
+
+        Returns:
+            None: This method does not return a value.
+
+        Examples:
+            >>> cprint.error("failed")
+            pteval->[ERROR]: failed
+        """
         print(cls._style("91", "pteval->[ERROR]: {}".format(string)))
 
     @classmethod
-    def success(cls, string: str):
+    def success(cls, string: str) -> None:
+        r"""Print a success message.
+
+        Args:
+            string (str): Message text.
+
+        Returns:
+            None: This method does not return a value.
+
+        Examples:
+            >>> cprint.success("finished")
+            pteval->[DONE]: finished
+        """
         print(cls._style("32", "pteval->[DONE]: {}".format(string)))
 
     @classmethod
-    def header(cls, string: str):
+    def header(cls, string: str) -> None:
+        r"""Print a bold header line.
+
+        Args:
+            string (str): Header text.
+
+        Returns:
+            None: This method does not return a value.
+
+        Examples:
+            >>> cprint.header("Results")
+            Results
+        """
         print(cls._style("1", string))
 
     @classmethod
-    def _header(cls, string: str):
+    def _header(cls, string: str) -> str:
+        """Return ``string`` styled as a bold header."""
         return cls._style("1", string)
 
-def fx_str_len(_str, length:int=12, pattern = ' ')-> str:
+def fx_str_len(_str: Any, length: int = 12, pattern: str = " ") -> str:
     """Pad or truncate a value to a fixed string length.
 
     Args:
-        _str: Value to format.
+        _str (Any): Value to format.
         length (int, optional): Target length. Defaults to ``12``.
         pattern (str, optional): Fill character. Defaults to a space.
 
@@ -88,11 +151,18 @@ def adjust_dict_vals(_dict: Dict[str, Any], num: Union[int, float], _precision: 
 
     result: Dict[str, Any] = {}
     for idx, val in _dict.items():
-        if isinstance(val, tuple) and len(val) == 2 and all(isinstance(v, (int, float)) for v in val):
+        if (
+            isinstance(val, tuple)
+            and len(val) == 2
+            and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool)
+                for v in val
+            )
+        ):
             new_val_mean = val[0] if num == 1 else val[0] / num
             new_val_std = val[1] if num == 1 else val[1] / num
             result[idx] = f"{round(new_val_mean, _precision)}±{round(new_val_std, _precision)}"
-        elif isinstance(val, (int, float)):
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
             new_val = val if num == 1 else val / num
             result[idx] = round(new_val, _precision)
         else:
@@ -100,7 +170,7 @@ def adjust_dict_vals(_dict: Dict[str, Any], num: Union[int, float], _precision: 
             result[idx] = val
     return result
 
-def numerical_unit_to_num(symbol:str)-> float:
+def numerical_unit_to_num(symbol: str) -> float:
     """Return the numeric multiplier for a unit symbol.
 
     Args:
@@ -122,24 +192,24 @@ def numerical_unit_to_num(symbol:str)-> float:
 
     return mapper.get(symbol, 1)
 
-def time_unit_to_millisecond(symbol:str)-> Optional[float]:
+def time_unit_to_millisecond(symbol: str) -> Optional[float]:
     """
     Converts a time unit symbol to its equivalent value in milliseconds.
 
     Args:
         symbol (str): The time unit symbol to convert. Supported symbols are:
-                      'ns' for nanoseconds,
-                      'µs' for microseconds,
-                      'ms' for milliseconds,
-                      's' for seconds,
-                      'm' for minutes,
-                      'h' for hours,
-                      'd' for days.
+                      ``'ns'`` for nanoseconds,
+                      ``'us'``, ``'µs'``, or ``'μs'`` for microseconds,
+                      ``'ms'`` for milliseconds,
+                      ``'s'`` for seconds,
+                      ``'m'`` for minutes,
+                      ``'h'`` for hours,
+                      ``'d'`` for days.
 
     Returns:
         Optional[float]: The equivalent value in milliseconds. If the symbol is not recognized, returns None.
 
-    Example:
+    Examples:
         >>> time_unit_to_millisecond('s')
         1000
         >>> time_unit_to_millisecond('m')
@@ -163,15 +233,23 @@ def time_unit_to_millisecond(symbol:str)-> Optional[float]:
 
     return mapper.get(symbol, None)
 
-def get_time_unit(milliseconds_list:List)-> Tuple[Union[int, float], str]:
+def get_time_unit(
+    milliseconds_list: Iterable[Any]
+) -> Tuple[Union[int, float], str]:
     """Choose a time unit from the mean of durations in milliseconds.
 
     Args:
-        milliseconds_list (List): Time durations in milliseconds.
+        milliseconds_list (Iterable[Any]): Time durations in milliseconds.
 
     Returns:
         Tuple[Union[int, float], str]: Divisor and unit symbol such as ``'ms'``
         or ``'s'``. Returns ``(1, 'ms')`` when no positive value is given.
+
+    Examples:
+        >>> get_time_unit([10.0, 20.0])
+        (1, 'ms')
+        >>> get_time_unit([1500.0])
+        (1000, 's')
     """
 
     div, symbol, mean = 1, 'ms' , 0
@@ -200,12 +278,14 @@ def get_time_unit(milliseconds_list:List)-> Tuple[Union[int, float], str]:
 
     return div, symbol
 
-def get_numerical_unit(num_list:List, is_common_num=False)-> Tuple[Union[int, float], str]:
+def get_numerical_unit(
+    num_list: Iterable[Any], is_common_num: bool = False
+) -> Tuple[Union[int, float], str]:
     r"""Choose a numeric unit from the mean of a list of numbers.
 
     Args:
-        num_list (List): Numeric values. Non-numeric and non-positive items are
-            ignored.
+        num_list (Iterable[Any]): Numeric values. Non-numeric and non-positive
+            items are ignored.
         is_common_num (bool, optional): If ``True``, use ``'B'`` for billions;
             otherwise use ``'G'``. Defaults to ``False``.
 
@@ -249,14 +329,16 @@ def get_numerical_unit(num_list:List, is_common_num=False)-> Tuple[Union[int, fl
 
     return div, symbol
 
-def get_byte_unit(num_list: List) -> Tuple[Union[int, float], str]:
+def get_byte_unit(
+    num_list: Iterable[Any]
+) -> Tuple[Union[int, float], str]:
     r"""Choose a binary byte prefix from the mean of byte counts.
 
     Uses IEC binary units with powers of 1024.
 
     Args:
-        num_list (List): Byte values. Non-numeric and non-positive items are
-            ignored.
+        num_list (Iterable[Any]): Byte values. Non-numeric and non-positive
+            items are ignored.
 
     Returns:
         Tuple[Union[int, float], str]: Divisor and binary prefix (``'Ki'``,
@@ -287,23 +369,34 @@ def get_byte_unit(num_list: List) -> Tuple[Union[int, float], str]:
         return 1024 ** 2, 'Mi'
     return 1024, 'Ki'
 
-def fancy_printer(inp_dic:dict, title:str ='Values', padding=(2,1), separate_rows=False)->None:
+def fancy_printer(
+    inp_dic: Mapping[Any, Any],
+    title: str = "Values",
+    padding: Tuple[int, int] = (2, 1),
+    separate_rows: bool = False,
+) -> None:
     r"""Print a dictionary as a formatted table.
 
     Args:
-        inp_dic (dict): Values to print.
+        inp_dic (Mapping[Any, Any]): Values to print.
         title (str, optional): Title for the value column. Defaults to
             ``'Values'``.
-        padding (tuple, optional): Padding for keys and values. Defaults to
-            ``(2, 1)``.
+        padding (Tuple[int, int], optional): Padding for keys and values.
+            Defaults to ``(2, 1)``.
         separate_rows (bool, optional): If ``True``, separate rows with a
             line. Defaults to ``False``.
 
     Returns:
-        None
+        None: This function does not return a value.
 
     Examples:
         >>> fancy_printer({'Name': 'Alice', 'Age': 30}, title='Details')
+        *****************************
+        |  Model      |  Details    |
+        +=============+=============+
+        |  Name       |  Alice      |
+        |  Age        |  30         |
+        *****************************
     """
     if not inp_dic:
         return
@@ -315,8 +408,6 @@ def fancy_printer(inp_dic:dict, title:str ='Values', padding=(2,1), separate_row
     lnk = max(min_lnk,max_k)
     lnv = max(min_linv, max_v, len(str(title)))
     hf = fx_str_len('*',lnk+lnv+sum(padding)*2+3,'*')#header and footer and 3 is number of | sybmbol
-    sepR = fx_str_len('-',lnk+lnv+sum(padding)*2+3,'-')#rows seperetor
-
     sepR = '+' + fx_str_len("", lnk + sum(padding) , "-")+ '+' + fx_str_len("", lnv + sum(padding) , "-") + '+'
 
     # header of table
@@ -351,6 +442,12 @@ def normalize_export_format(export_format: str) -> str:
 
     Raises:
         ValueError: If ``export_format`` is not supported.
+
+    Examples:
+        >>> normalize_export_format('md')
+        'markdown'
+        >>> normalize_export_format('TEX')
+        'latex'
     """
     fmt = str(export_format).lower()
     fmt = {"md": "markdown", "tex": "latex"}.get(fmt, fmt)
@@ -375,8 +472,29 @@ def _latex_escape(value: Any) -> str:
         "{": r"\{",
         "}": r"\}",
         "±": r"$\pm$",
+        "µ": r"$\mu$",
+        "μ": r"$\mu$",
+        "<": r"\textless{}",
+        ">": r"\textgreater{}",
     }
     return "".join(mapping.get(char, char) for char in str(value))
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats with JSON-safe values."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        if math.isnan(value):
+            return None
+        return "inf" if value > 0 else "-inf"
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def export_table(
@@ -386,6 +504,7 @@ def export_table(
     path: Optional[str] = None,
     headers: Optional[Dict[str, str]] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    booktabs: bool = False,
 ) -> str:
     r"""Convert an ``evaluate_models`` result dictionary to a report-ready table string.
 
@@ -410,6 +529,11 @@ def export_table(
             output adds it as the top-level key ``"_environment"``. LaTeX
             output adds one comment line per key before the table. CSV and
             Markdown output ignore it. Defaults to ``None``.
+        booktabs (bool, optional): If ``True`` and
+            ``export_format='latex'``, use the ``booktabs`` rules
+            ``\toprule``, ``\midrule``, and ``\bottomrule`` instead of
+            ``\hline``. This needs ``\usepackage{booktabs}`` in the LaTeX
+            document. Ignored for other formats. Defaults to ``False``.
 
     Returns:
         str: The table as text.
@@ -417,7 +541,7 @@ def export_table(
     Raises:
         ValueError: If ``full_result`` is empty or ``export_format`` is not supported.
 
-    Example:
+    Examples:
         >>> result = {'num_par': {'model_1': 55}, 'size': {'model_1': 0.0002}}
         >>> print(export_table(result, export_format='markdown'), end='')
         | Model   | num_par | size   |
@@ -443,7 +567,7 @@ def export_table(
 
         payload = {
             str(model): {
-                display_name: (
+                display_name: _json_safe(
                     full_result[metric].get(model, "")
                     if full_result[metric].get(model) is not None
                     else ""
@@ -453,7 +577,7 @@ def export_table(
             for model in model_names
         }
         if metadata:
-            payload["_environment"] = metadata
+            payload["_environment"] = _json_safe(metadata)
         text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     elif fmt == "csv":
         import csv
@@ -507,16 +631,24 @@ def export_table(
                     else str(value).replace("\r", " ").replace("\n", " ").replace("%", r"\%")
                 )
                 comment_lines.append(f"% pteval-environment {key}: {safe_value}")
+        if booktabs:
+            top_rule, mid_rule, bottom_rule = (
+                r"\toprule",
+                r"\midrule",
+                r"\bottomrule",
+            )
+        else:
+            top_rule = mid_rule = bottom_rule = r"\hline"
         lines = comment_lines + [
             r"\begin{tabular}{" + col_spec + "}",
-            r"\hline",
+            top_rule,
             " & ".join(_latex_escape(v) for v in ["Model", *display_names]) + r" \\",
-            r"\hline",
+            mid_rule,
         ]
         for model in model_names:
             values = [str(model), *[cell(metric, model) for metric in metric_names]]
             lines.append(" & ".join(_latex_escape(v) for v in values) + r" \\")
-        lines += [r"\hline", r"\end{tabular}"]
+        lines += [bottom_rule, r"\end{tabular}"]
         text = "\n".join(lines) + "\n"
 
     if path is not None:
@@ -597,6 +729,8 @@ def parse_parameter_details(
         if depth >= max_depth:
             return
         for param_name, num_par in parameter_sizes.items():
+            if param_name == "":
+                continue
             if param_name.count(".") == depth and param_name.startswith(prefix):
                 filler = " " * (depth + 1)
 
@@ -610,6 +744,5 @@ def parse_parameter_details(
                     crawl_hierarchy(depth + 1, param_name + ".")
 
     crawl_hierarchy(0, "")
-    out.pop(" ", None)
 
     return dict(out)

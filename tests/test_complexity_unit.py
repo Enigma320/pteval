@@ -207,7 +207,7 @@ def test_get_flops_end_failure_after_success_warns_and_keeps_value(fake_calflops
     with patch(
         "pteval.tools.complexity.calflops_exist", return_value=True
     ), patch("pteval.tools.complexity.thop_exist", return_value=False):
-        with pytest.warns(RuntimeWarning, match="Cannot estimate FLOPs"):
+        with pytest.warns(RuntimeWarning, match="cleanup failed"):
             result = tools.get_flops(model, x, fancy_print=False)
 
     assert result == {"model_1": 1000}
@@ -223,7 +223,7 @@ def test_get_macs_end_failure_after_success_warns_and_keeps_value(fake_calflops)
     with patch(
         "pteval.tools.complexity.calflops_exist", return_value=True
     ), patch("pteval.tools.complexity.thop_exist", return_value=False):
-        with pytest.warns(RuntimeWarning, match="Cannot estimate MACs"):
+        with pytest.warns(RuntimeWarning, match="cleanup failed"):
             result = tools.get_macs(model, x, fancy_print=False)
 
     assert result == {"model_1": 500}
@@ -276,7 +276,7 @@ def test_flops_import_error_when_calflops_missing():
     x = torch.randn(1, 4)
     with patch("pteval.tools.complexity.calflops_exist", return_value=False):
         with pytest.raises(ImportError, match="calflops"):
-            tools.get_flops(model, x, fancy_print=False)
+            tools.get_flops(model, x, fancy_print=False, backend="calflops")
 
 
 def test_count_par_details_depth_trainable_precision_and_validation():
