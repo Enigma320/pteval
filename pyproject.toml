@@ -57,6 +57,7 @@ macs = ["thop"]
 runtimes = ["onnx", "onnxruntime"]
 all = ["calflops", "thop", "onnx", "onnxruntime"]
 dev = [
+    "numpy",
     "pytest>=7.0",
     "pytest-cov",
     "ruff",

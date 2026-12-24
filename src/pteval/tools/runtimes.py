@@ -695,10 +695,40 @@ def _quantize_onnx_model(src_path: str, dst_path: str) -> None:
         ) from exc
 
 
+def _torchscript_builders() -> tuple[Any, Any]:
+    """Return the TorchScript ``script`` and ``trace`` builders.
+
+    PyTorch 2.16 removed ``script`` and ``trace`` from the public ``torch.jit``
+    namespace, so a missing attribute means the running PyTorch cannot build
+    TorchScript modules.
+
+    Returns:
+        tuple[Any, Any]: The ``torch.jit.script`` and ``torch.jit.trace``
+        functions.
+
+    Raises:
+        RuntimeError: If the running PyTorch does not ship TorchScript.
+
+    Examples:
+        >>> script, trace = _torchscript_builders()  # doctest: +SKIP
+    """
+    script = getattr(torch.jit, "script", None)
+    trace = getattr(torch.jit, "trace", None)
+    if script is None or trace is None:
+        raise RuntimeError(
+            "TorchScript is not available in PyTorch "
+            f"{torch.__version__}: torch.jit.script and torch.jit.trace were "
+            "removed in PyTorch 2.16. Use the 'eager' or 'compile' runtime "
+            "instead, or install PyTorch 2.15 or older."
+        )
+    return script, trace
+
+
 def _build_torchscript_variant(
     baseline: nn.Module, inputs: Any, device: torch.device
 ) -> nn.Module:
     """Create a TorchScript copy with scripting and a tracing fallback."""
+    script, trace = _torchscript_builders()
     if isinstance(inputs, Mapping):
         raise TypeError(
             "TorchScript variants need a tensor or a tuple of tensors as inputs."
@@ -711,7 +741,7 @@ def _build_torchscript_variant(
     target = baseline.model if unwrap_wrapper else baseline
     scripted_model = copy.deepcopy(target).eval().to(device)
     try:
-        scripted = torch.jit.script(scripted_model)
+        scripted = script(scripted_model)
         with torch.no_grad():
             scripted(*call_args)
         scripted.eval()
@@ -720,7 +750,7 @@ def _build_torchscript_variant(
         traced_model = copy.deepcopy(target).eval().to(device)
         trace_inputs = call_args[0] if len(call_args) == 1 else call_args
         with torch.no_grad():
-            traced = torch.jit.trace(traced_model, trace_inputs)
+            traced = trace(traced_model, trace_inputs)
         traced.eval()
         built = traced
     if isinstance(baseline, model_wrapper) and unwrap_wrapper:
@@ -756,7 +786,8 @@ def build_runtime_variants(
     - ``'eager'``: FP32 baseline copy.
     - ``'compile'``: ``torch.compile`` copy. Needs PyTorch >= 2.0.
     - ``'torchscript'``: TorchScript copy made with ``torch.jit.script`` and
-      a ``torch.jit.trace`` fallback. Needs a sample input.
+      a ``torch.jit.trace`` fallback. Needs a sample input. Needs PyTorch 2.15
+      or older, because PyTorch 2.16 removed both APIs.
     - ``'amp'``: copy that runs inside ``torch.autocast`` with ``amp_dtype``.
     - ``'fp16'``: autocast with ``torch.float16`` (CUDA and MPS).
     - ``'bf16'``: autocast with ``torch.bfloat16``.

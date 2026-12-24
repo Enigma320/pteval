@@ -21,6 +21,8 @@ from pteval.tools.runtimes import (
     get_output_drift,
 )
 
+_HAS_TORCHSCRIPT = hasattr(torch.jit, "script") and hasattr(torch.jit, "trace")
+
 
 def _tiny_model() -> nn.Module:
     torch.manual_seed(0)
@@ -665,7 +667,17 @@ def test_compare_runtimes_include_environment_and_compile_options():
     assert "breakeven_runs" in out
 
 
+def test_build_runtime_variants_reports_removed_torchscript_api():
+    with patch.object(torch.jit, "script", None), patch.object(torch.jit, "trace", None):
+        with pytest.raises(RuntimeError, match="TorchScript is not available"):
+            build_runtime_variants(
+                _tiny_model(), torch.randn(2, 8), runtimes=("torchscript",)
+            )
+
+
 def test_build_runtime_variants_torchscript_shared_timing_loop():
+    if not _HAS_TORCHSCRIPT:
+        pytest.skip("PyTorch 2.16 removed torch.jit.script and torch.jit.trace")
     model = _tiny_model()
     x = torch.randn(2, 8)
     variants = build_runtime_variants(model, x, runtimes=("eager", "torchscript"))
