@@ -668,7 +668,9 @@ def test_compare_runtimes_include_environment_and_compile_options():
 
 
 def test_build_runtime_variants_reports_removed_torchscript_api():
-    with patch.object(torch.jit, "script", None), patch.object(torch.jit, "trace", None):
+    with patch.object(torch.jit, "script", None, create=True), patch.object(
+        torch.jit, "trace", None, create=True
+    ):
         with pytest.raises(RuntimeError, match="TorchScript is not available"):
             build_runtime_variants(
                 _tiny_model(), torch.randn(2, 8), runtimes=("torchscript",)
