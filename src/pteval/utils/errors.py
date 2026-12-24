@@ -1,3 +1,13 @@
+"""Forward-pass error classification and per-model error probes.
+
+Turns common PyTorch failures such as CUDA out-of-memory, dtype mismatch, and
+shape mismatch into short tags. Runs one forward pass per model to collect
+those tags, so callers can skip or report broken models.
+
+Key entry points: :func:`classify_pt_error`, :func:`forward_errors`, and
+:func:`get_error_types_of_models`.
+"""
+
 from __future__ import annotations
 
 from typing import Any, Dict, List, Union

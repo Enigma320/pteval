@@ -1,3 +1,13 @@
+"""Console output, unit scaling, and table export helpers.
+
+Prints styled messages and formatted tables, converts raw values into readable
+units, and writes table exports. The tool functions share these helpers for
+consistent output.
+
+Key entry points: :class:`cprint`, :func:`fancy_printer`,
+:func:`export_table`, and :func:`parse_parameter_details`.
+"""
+
 from __future__ import annotations
 
 import math

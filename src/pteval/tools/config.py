@@ -1,3 +1,11 @@
+"""Global tool settings and the defaults-injection decorator.
+
+Holds the :class:`tools_cfg` class with the shared defaults for printing,
+precision, units, OOM handling, argument handling, and input unpacking.
+:func:`auto_update_defaults` fills tool arguments from ``tools_cfg`` at call
+time, so a changed default applies without editing each function.
+"""
+
 from __future__ import annotations
 
 from contextlib import contextmanager

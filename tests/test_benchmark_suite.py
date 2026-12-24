@@ -134,8 +134,9 @@ def _patch_run_matrix(
         runs,
         adaptive=False,
         tol=0.01,
+        host_failures=None,
     ):
-        del model, inputs, device, warmup, runs, tol
+        del model, inputs, device, warmup, runs, tol, host_failures
         runtimes_list = list(runtimes)
         compare_calls.append(runtimes_list)
         return (
@@ -813,13 +814,15 @@ def _write_machine_archive(
     tamper: bool = False,
     archive_name: str = "",
     matrix_record: Optional[Dict[str, Any]] = None,
+    adaptive_payload: Optional[Dict[str, Any]] = None,
+    scaling_entries: Optional[List[Dict[str, Any]]] = None,
     extra_file: bool = False,
 ) -> Path:
     root = base_dir / machine_id
     files: Dict[str, Any] = {
         "machine_info.json": {
             "machine_id": machine_id,
-            "pteval_version": "1.3.0",
+            "pteval_version": "1.3.1",
             "python_version": "3.8.6",
             "os": "TestOS",
             "cpu_model": "Test CPU",
@@ -835,32 +838,44 @@ def _write_machine_archive(
             "metadata": {
                 "config": {"smoke": True},
                 "environment": {
-                    "pteval_version": "1.3.0",
+                    "pteval_version": "1.3.1",
                     "device": "cpu",
                     "python_version": "3.8.6",
                 },
             },
             "results": [matrix_record or _synthetic_matrix_record(1)],
         },
-        "adaptive/adaptive_eval_results.json": _synthetic_adaptive_payload(),
+        "adaptive/adaptive_eval_results.json": (
+            adaptive_payload or _synthetic_adaptive_payload()
+        ),
         "scaling/scaling_results.json": {
-            "results": [
-                {
-                    "model": "smoke_cnn",
-                    "device": "cpu",
-                    "max_batch_size": 4,
-                    "points": [
-                        {
-                            "batch_size": 1,
-                            "throughput_samples_per_s": 500.0,
-                        },
-                        {
-                            "batch_size": 4,
-                            "throughput_samples_per_s": 1800.0,
-                        },
-                    ],
-                }
-            ]
+            "results": (
+                scaling_entries
+                if scaling_entries is not None
+                else [
+                    {
+                        "model": "smoke_cnn",
+                        "device": "cpu",
+                        "max_batch_size": 4,
+                        "max_batch_cap": 64,
+                        "hit_oom_boundary": False,
+                        "points": [
+                            {
+                                "batch_size": 1,
+                                "throughput_samples_per_s": 500.0,
+                                "peak_gpu_mem_bytes": 512 * 1024**2,
+                                "throughput_per_gb": 500.0,
+                            },
+                            {
+                                "batch_size": 4,
+                                "throughput_samples_per_s": 1800.0,
+                                "peak_gpu_mem_bytes": 1024 * 1024**2,
+                                "throughput_per_gb": 1800.0,
+                            },
+                        ],
+                    }
+                ]
+            )
         },
     }
     manifest_files: Dict[str, Dict[str, Any]] = {}
@@ -917,7 +932,7 @@ def test_aggregate_tables_include_torchscript_and_environment(tmp_path):
                 "metadata": {
                     "config": {"precision_modes": {"cpu": {"fp32": "float32"}}},
                     "environment": {
-                        "pteval_version": "1.3.0",
+                        "pteval_version": "1.3.1",
                         "device": "cpu",
                         "cpu_count": 4,
                         "torch_version": torch.__version__,
@@ -968,7 +983,7 @@ def test_aggregate_tables_include_torchscript_and_environment(tmp_path):
         encoding="utf-8"
     )
     assert "Benchmark device" in env_md
-    assert "1.3.0" in env_md
+    assert "1.3.1" in env_md
 
 
 def test_merge_results_verifies_and_builds_all_tables_and_summary(tmp_path):
@@ -996,6 +1011,12 @@ def test_merge_results_verifies_and_builds_all_tables_and_summary(tmp_path):
         tex_text = tex_path.read_text(encoding="utf-8")
         assert r"\toprule" in tex_text
         assert r"\bottomrule" in tex_text
+        assert r"% Requires \usepackage{graphicx}" in tex_text
+        assert r"\resizebox{\textwidth}{!}{" in tex_text
+        assert tex_text.index(r"\resizebox{") < tex_text.index(
+            r"\begin{tabular}"
+        )
+        assert tex_text.index(r"\end{tabular}") < tex_text.index("\n}\n")
     table3_md = (merged_dir / "table3_runtime_backends.md").read_text(
         encoding="utf-8"
     )
@@ -1011,6 +1032,11 @@ def test_merge_results_verifies_and_builds_all_tables_and_summary(tmp_path):
         encoding="utf-8"
     )
     assert "500.0 -> 1800.0" in table5_md
+    assert ">=64" in table5_md
+    assert "Peak VRAM (MiB)" in table5_md
+    assert "Peak Throughput/GB" in table5_md
+    assert "1024.0" in table5_md
+    assert "1800.0" in table5_md
     summary_json = json.loads(
         (merged_dir / "paper_summary.json").read_text(encoding="utf-8")
     )
@@ -1403,11 +1429,46 @@ def test_run_paper_suite_routes_primary_device_and_sanitizes_machine_id():
         "paper_fast", "cuda"
     )
     assert matrix_args[matrix_args.index("--devices") + 1] == "cuda"
-    runtimes = matrix_args[matrix_args.index("--runtimes") + 1]
-    for name in ("onnx", "onnx_int8", "int8", "amp"):
-        assert name in runtimes
+    assert matrix_args[matrix_args.index("--precisions") + 1] == "fp32"
+    runtimes = matrix_args[matrix_args.index("--runtimes") + 1].split(",")
+    assert runtimes == [
+        "eager",
+        "compile",
+        "torchscript",
+        "onnx",
+        "onnx_int8",
+        "fp16",
+        "bf16",
+    ]
+    assert "int8" not in runtimes
+    assert "amp" not in runtimes
     assert adaptive_args[adaptive_args.index("--device") + 1] == "cuda"
     assert scaling_args[scaling_args.index("--device") + 1] == "cuda"
+    assert "--max-batch-size" not in scaling_args
+
+    cpu_matrix, _cpu_adaptive, _cpu_scaling = module._profile_stage_args(
+        "paper_fast", "cpu"
+    )
+    assert cpu_matrix[cpu_matrix.index("--precisions") + 1] == "fp32"
+    cpu_scaling = _cpu_scaling
+    assert cpu_scaling[cpu_scaling.index("--max-batch-size") + 1] == "32"
+    assert cpu_matrix[cpu_matrix.index("--runtimes") + 1].split(",") == [
+        "eager",
+        "torchscript",
+        "onnx",
+        "onnx_int8",
+        "int8",
+    ]
+
+    mps_matrix, _mps_adaptive, _mps_scaling = module._profile_stage_args(
+        "paper_fast", "mps"
+    )
+    assert mps_matrix[mps_matrix.index("--precisions") + 1] == "fp32"
+    mps_runtimes = mps_matrix[
+        mps_matrix.index("--runtimes") + 1
+    ].split(",")
+    assert mps_runtimes == ["eager", "torchscript", "fp16"]
+    assert "amp" not in mps_runtimes
     assert module._sanitize_machine_id("  My Box!! ") == "my-box"
 
 
@@ -1463,3 +1524,563 @@ def test_merge_results_splits_wins_and_rejects_unlisted_files(tmp_path):
     )
     with pytest.raises(SystemExit, match="not listed in manifest"):
         module.main([str(extra), "--output-dir", str(tmp_path / "extra_merged")])
+
+
+def test_merge_results_uses_per_fixed_runs_wall_clock_speedup(tmp_path):
+    module, _script = _load_benchmark_module("merge_results")
+    payload = _synthetic_adaptive_payload()
+    adaptive_row = next(
+        row for row in payload["summary"] if row["method"] == "adaptive"
+    )
+    adaptive_row["time_saved_pct"] = {"25": 25.0, "100": 50.0}
+    adaptive_row["wall_clock_speedup_mean"] = {"25": 2.5, "100": 4.25}
+    adaptive_row["wall_clock_speedup_median"] = {"25": 2.4, "100": 4.0}
+    archives = tmp_path / "archives"
+    zip_path = _write_machine_archive(
+        archives, "machine-speed", adaptive_payload=payload
+    )
+    merged = tmp_path / "merged"
+    assert module.main([str(zip_path), "--output-dir", str(merged)]) == 0
+    table4 = (merged / "table4_adaptive_vs_fixed.md").read_text(
+        encoding="utf-8"
+    )
+    adaptive_line = next(
+        line
+        for line in table4.splitlines()
+        if line.startswith("| machine-speed") and "Adaptive" in line
+    )
+    cells = [cell.strip() for cell in adaptive_line.strip("|").split("|")]
+    assert cells[14] == "100"
+    assert cells[15] == "50.0"
+    assert cells[16] == "4.250"
+
+
+def test_merge_results_counts_wins_only_strictly_above_one(tmp_path):
+    module, _script = _load_benchmark_module("merge_results")
+    record = _synthetic_matrix_record(1)
+    record["speedup"]["torchscript"] = 1.0
+    record["speedup"]["onnx"] = None
+    record["significant_adj"]["onnx"] = True
+    record["significant_mann_whitney_adj"]["onnx"] = True
+    record["p_value_adj"]["onnx"] = 0.01
+    record["p_value_mann_whitney_adj"]["onnx"] = 0.01
+    archives = tmp_path / "archives"
+    zip_path = _write_machine_archive(
+        archives, "machine-tie", matrix_record=record
+    )
+    merged = tmp_path / "merged"
+    assert module.main([str(zip_path), "--output-dir", str(merged)]) == 0
+    summary = json.loads(
+        (merged / "paper_summary.json").read_text(encoding="utf-8")
+    )
+    wins = summary["significant_runtime_wins"]
+    assert wins["count"] == 1
+    assert wins["by_runtime"] == {"compile": 1}
+    assert summary["significant_slowdowns"]["count"] == 0
+
+
+def test_run_scaling_parse_args_rejects_unavailable_device(capsys):
+    module, _script = _load_benchmark_module("run_scaling")
+    with pytest.raises(SystemExit) as excinfo:
+        module._parse_args(["--device", "not-a-real-device"])
+    assert excinfo.value.code == 2
+    assert "not available" in capsys.readouterr().err
+
+
+def test_get_output_drift_stages_reference_and_candidates_sequentially():
+    from pteval.tools.runtimes import get_output_drift
+
+    events: List[str] = []
+
+    class TrackingModel(nn.Module):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+            self.lin = nn.Linear(4, 2)
+
+        def forward(self, x):
+            events.append(f"{self.name}:forward")
+            return self.lin(x)
+
+        def to(self, *args, **kwargs):
+            target = args[0] if args else kwargs.get("device")
+            events.append(f"{self.name}:to:{target}")
+            return super().to(*args, **kwargs)
+
+    ref = TrackingModel("ref")
+    cand = TrackingModel("cand")
+    drift = get_output_drift(
+        ref, {"cand": cand}, torch.randn(1, 4), device="cpu"
+    )
+    assert "cand" in drift
+    assert events == [
+        "ref:to:cpu",
+        "ref:forward",
+        "ref:to:cpu",
+        "cand:to:cpu",
+        "cand:forward",
+        "cand:to:cpu",
+    ]
+
+
+def test_run_matrix_measures_macs_and_flops_before_precision_cast(tmp_path):
+    module, _script = _load_benchmark_module("run_matrix")
+    seen: List[tuple] = []
+
+    def fake_macs(model, inputs):
+        seen.append(
+            (
+                "macs",
+                next(model.parameters()).dtype,
+                inputs.dtype,
+            )
+        )
+        return 8
+
+    def fake_flops(model, inputs):
+        seen.append(
+            (
+                "flops",
+                next(model.parameters()).dtype,
+                inputs.dtype,
+            )
+        )
+        return 16
+
+    def fake_compare(
+        model,
+        inputs,
+        runtimes,
+        device,
+        warmup,
+        runs,
+        adaptive=False,
+        tol=0.01,
+        host_failures=None,
+    ):
+        del model, inputs, device, warmup, runs, tol, host_failures
+        runtime_list = list(runtimes)
+        return _fake_compare_result(runtime_list, adaptive=adaptive), {}, False
+
+    args = module._parse_args(
+        [
+            "--devices",
+            "cpu",
+            "--precisions",
+            "fp16",
+            "--runtimes",
+            "eager",
+            "--batch-sizes",
+            "1",
+            "--warmup",
+            "1",
+            "--runs",
+            "2",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    with patch.object(
+        module,
+        "get_model_registry",
+        return_value=_fake_registry(("model_a",)),
+    ), patch.object(
+        module, "_effective_precisions", return_value=["fp16"]
+    ), patch.object(module, "_measure_macs", side_effect=fake_macs), patch.object(
+        module, "_measure_flops", side_effect=fake_flops
+    ), patch.object(
+        module, "_compare_with_fallback", side_effect=fake_compare
+    ), patch.object(module, "get_environment_info", return_value={}):
+        assert module._run(args) == 0
+    assert seen == [
+        ("macs", torch.float32, torch.float32),
+        ("flops", torch.float32, torch.float32),
+    ]
+    payload = json.loads(
+        (tmp_path / "raw_results.json").read_text(encoding="utf-8")
+    )
+    record = payload["results"][0]
+    assert record["precision"] == "fp16"
+    assert record["num_macs"] == 8
+    assert record["num_flops"] == 16
+
+
+def test_prescreen_runtime_rejects_cpu_fp16_and_unsupported_cuda_bf16():
+    module, _script = _load_benchmark_module("run_matrix")
+    assert module._prescreen_runtime("fp16", "cpu", "fp32") is not None
+    assert module._prescreen_runtime("fp16", "cuda", "fp32") is None
+    with patch.object(module, "_cuda_bf16_supported", return_value=False):
+        assert module._prescreen_runtime("bf16", "cuda", "fp32") is not None
+    with patch.object(module, "_cuda_bf16_supported", return_value=True):
+        assert module._prescreen_runtime("bf16", "cuda", "fp32") is None
+
+
+def test_prescreen_runtime_skips_autocast_runtimes_for_pure_cast_cells():
+    module, _script = _load_benchmark_module("run_matrix")
+    for precision in ("fp16", "bf16", "int8"):
+        for runtime in ("amp", "fp16", "bf16"):
+            reason = module._prescreen_runtime(runtime, "cuda", precision)
+            assert reason is not None
+            assert "autocast" in reason
+    for runtime in ("amp", "fp16"):
+        assert module._prescreen_runtime(runtime, "cuda", "fp32") is None
+    with patch.object(module, "_cuda_bf16_supported", return_value=True):
+        assert module._prescreen_runtime("bf16", "cuda", "fp32") is None
+
+
+def test_compare_with_fallback_remembers_host_runtime_failures():
+    module, _script = _load_benchmark_module("run_matrix")
+    calls: List[List[str]] = []
+
+    def fake_compare(
+        model, inputs, runtimes, device, warmup, runs, adaptive=False, tol=0.01
+    ):
+        del model, inputs, device, warmup, runs, adaptive, tol
+        runtime_list = list(runtimes)
+        calls.append(runtime_list)
+        if "compile" in runtime_list:
+            raise RuntimeError("Triton is not available")
+        return {"marker": "joint"}
+
+    host_failures: Dict[str, str] = {}
+    with patch.object(module, "_compare_once", side_effect=fake_compare):
+        result, skipped, isolated = module._compare_with_fallback(
+            nn.Linear(4, 2),
+            torch.randn(1, 4),
+            ("eager", "compile", "torchscript"),
+            "cpu",
+            1,
+            2,
+            host_failures=host_failures,
+        )
+        assert result == {"marker": "joint"}
+        assert "compile" in skipped
+        assert ("cpu", "compile") in host_failures
+        assert isolated is False
+        calls.clear()
+        second_result, second_skipped, _ = module._compare_with_fallback(
+            nn.Linear(4, 2),
+            torch.randn(1, 4),
+            ("eager", "compile", "torchscript"),
+            "cpu",
+            1,
+            2,
+            host_failures=host_failures,
+        )
+    assert second_result == {"marker": "joint"}
+    assert "compile" in second_skipped
+    assert calls == [["eager", "torchscript"]]
+
+
+def test_compare_with_fallback_does_not_cache_model_specific_or_oom_failures():
+    module, _script = _load_benchmark_module("run_matrix")
+    for runtime_name, message in (
+        ("onnx", "ONNX export failed: unsupported operator aten::foo"),
+        ("onnx", "CUDA out of memory. Tried to allocate 1 GiB"),
+        (
+            "compile",
+            "torch.compile failed for mode 'default' and backend "
+            "'inductor': unsupported graph break",
+        ),
+    ):
+        calls: List[List[str]] = []
+
+        def fake_compare(
+            model,
+            inputs,
+            runtimes,
+            device,
+            warmup,
+            runs,
+            adaptive=False,
+            tol=0.01,
+            *,
+            runtime_name=runtime_name,
+            message=message,
+            calls=calls,
+        ):
+            del model, inputs, device, warmup, runs, adaptive, tol
+            runtime_list = list(runtimes)
+            calls.append(runtime_list)
+            if runtime_name in runtime_list:
+                raise RuntimeError(message)
+            return {"marker": "ok"}
+
+        host_failures: Dict[Any, str] = {}
+        match_runtimes = ("eager", runtime_name)
+        with patch.object(module, "_compare_once", side_effect=fake_compare):
+            module._compare_with_fallback(
+                nn.Linear(4, 2),
+                torch.randn(1, 4),
+                match_runtimes,
+                "cpu",
+                1,
+                2,
+                host_failures=host_failures,
+            )
+            calls.clear()
+            module._compare_with_fallback(
+                nn.Linear(4, 2),
+                torch.randn(1, 4),
+                match_runtimes,
+                "cpu",
+                1,
+                2,
+                host_failures=host_failures,
+            )
+        assert host_failures == {}
+        assert ["eager", runtime_name] in calls
+
+
+def test_run_matrix_records_outofmem_latency_as_error_and_summary_note(
+    tmp_path,
+):
+    module, _script = _load_benchmark_module("run_matrix")
+
+    def fake_compare(
+        model,
+        inputs,
+        runtimes,
+        device,
+        warmup,
+        runs,
+        adaptive=False,
+        tol=0.01,
+        host_failures=None,
+    ):
+        del model, inputs, device, warmup, runs, tol, host_failures
+        runtime_list = list(runtimes)
+        result = _fake_compare_result(runtime_list, adaptive=adaptive)
+        result["inf_cpu"]["torchscript"] = "OutOfMem"
+        return result, {}, False
+
+    matrix_dir = tmp_path / "matrix"
+    args = module._parse_args(
+        [
+            "--devices",
+            "cpu",
+            "--runtimes",
+            "eager,torchscript",
+            "--batch-sizes",
+            "1",
+            "--warmup",
+            "1",
+            "--runs",
+            "2",
+            "--output-dir",
+            str(matrix_dir),
+        ]
+    )
+    with patch.object(
+        module,
+        "get_model_registry",
+        return_value=_fake_registry(("model_a",)),
+    ), patch.object(
+        module, "_compare_with_fallback", side_effect=fake_compare
+    ), patch.object(
+        module, "get_environment_info", return_value={}
+    ), patch.object(
+        module, "_measure_macs", return_value=None
+    ):
+        assert module._run(args) == 0
+    payload = json.loads(
+        (matrix_dir / "raw_results.json").read_text(encoding="utf-8")
+    )
+    record = payload["results"][0]
+    assert record["runtime_status"]["eager"] == "ok"
+    assert record["runtime_status"]["torchscript"] == "error: OutOfMem"
+
+    merge_module, _merge_script = _load_benchmark_module("merge_results")
+    archive = _write_machine_archive(
+        tmp_path / "archives", "machine-oom", matrix_record=record
+    )
+    merged = tmp_path / "merged"
+    assert merge_module.main([str(archive), "--output-dir", str(merged)]) == 0
+    summary = json.loads(
+        (merged / "paper_summary.json").read_text(encoding="utf-8")
+    )
+    notes = summary["oom_and_unsupported_notes"]["notes"]
+    assert any(
+        note.get("runtime") == "torchscript"
+        and "OutOfMem" in str(note.get("detail"))
+        for note in notes
+    )
+
+
+def test_run_matrix_marks_record_failed_when_eager_latency_is_error_tag(
+    tmp_path,
+):
+    module, _script = _load_benchmark_module("run_matrix")
+
+    def fake_compare(
+        model,
+        inputs,
+        runtimes,
+        device,
+        warmup,
+        runs,
+        adaptive=False,
+        tol=0.01,
+        host_failures=None,
+    ):
+        del model, inputs, device, warmup, runs, tol, host_failures
+        runtime_list = list(runtimes)
+        result = _fake_compare_result(runtime_list, adaptive=adaptive)
+        result["inf_cpu"]["eager"] = "OutOfMem"
+        return result, {}, False
+
+    args = module._parse_args(
+        [
+            "--devices",
+            "cpu",
+            "--runtimes",
+            "eager,torchscript",
+            "--batch-sizes",
+            "1",
+            "--warmup",
+            "1",
+            "--runs",
+            "2",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    with patch.object(
+        module,
+        "get_model_registry",
+        return_value=_fake_registry(("model_a",)),
+    ), patch.object(
+        module, "_compare_with_fallback", side_effect=fake_compare
+    ), patch.object(
+        module, "get_environment_info", return_value={}
+    ), patch.object(
+        module, "_measure_macs", return_value=None
+    ):
+        assert module._run(args) == 0
+    payload = json.loads(
+        (tmp_path / "raw_results.json").read_text(encoding="utf-8")
+    )
+    record = payload["results"][0]
+    assert record["runtime_status"]["eager"] == "error: OutOfMem"
+    assert "error" in record
+    assert "OutOfMem" in record["error"]
+
+
+def test_merge_results_preserves_scaling_outofmem_and_error_entries(tmp_path):
+    module, _script = _load_benchmark_module("merge_results")
+    scaling_entries = [
+        {
+            "model": "oom_model",
+            "device": "cuda",
+            "precision": "fp32",
+            "max_batch_size": "OutOfMem",
+            "max_batch_cap": 64,
+            "hit_oom_boundary": True,
+            "points": [],
+        },
+        {
+            "model": "broken_model",
+            "device": "cuda",
+            "precision": "fp32",
+            "error": "RuntimeError: scaling boom",
+            "points": [],
+        },
+    ]
+    archive = _write_machine_archive(
+        tmp_path / "archives",
+        "machine-scaling",
+        scaling_entries=scaling_entries,
+    )
+    merged = tmp_path / "merged"
+    assert module.main([str(archive), "--output-dir", str(merged)]) == 0
+    table5 = (merged / "table5_batch_scaling.md").read_text(encoding="utf-8")
+    oom_line = next(
+        line for line in table5.splitlines() if "oom_model" in line
+    )
+    error_line = next(
+        line for line in table5.splitlines() if "broken_model" in line
+    )
+    assert "OutOfMem" in oom_line
+    assert "error" in error_line
+    summary = json.loads(
+        (merged / "paper_summary.json").read_text(encoding="utf-8")
+    )
+    notes = summary["oom_and_unsupported_notes"]["notes"]
+    assert any(
+        note.get("kind") == "outofmem"
+        and note.get("model") == "oom_model"
+        for note in notes
+    )
+    assert any(
+        note.get("kind") == "error"
+        and "scaling boom" in str(note.get("detail"))
+        for note in notes
+    )
+
+
+def test_build_runtime_variants_charges_quant_only_to_ort_wrappers():
+    from pteval.tools import runtimes as module
+
+    class DummyWrapper:
+        def __init__(self, onnx_path, device="cpu"):
+            self.onnx_path = onnx_path
+            self._shared_owner = None
+
+    class FailingWrapper:
+        def __init__(self, onnx_path, device="cpu"):
+            del onnx_path, device
+            raise RuntimeError("ORT session failed")
+
+    clock = {"now": 0.0}
+
+    def fake_perf_counter() -> float:
+        clock["now"] += 0.001
+        return clock["now"]
+
+    def fake_export(model, inputs, path, opset=None) -> None:
+        del model, inputs, opset
+        clock["now"] += 1.0
+        Path(path).write_text("fake", encoding="utf-8")
+
+    def fake_quant(src, dst) -> None:
+        del src
+        clock["now"] += 2.0
+        Path(dst).write_text("fake", encoding="utf-8")
+
+    def run(order, wrapper_cls):
+        setup: Dict[str, float] = {}
+        with patch.object(
+            module, "ONNXRuntimeWrapper", wrapper_cls
+        ), patch.object(
+            module, "_export_onnx", side_effect=fake_export
+        ), patch.object(
+            module, "_quantize_onnx_model", side_effect=fake_quant
+        ), patch.object(
+            module, "_quantize_torch_dynamic", side_effect=lambda model: model
+        ), patch.object(
+            module, "_is_conv_heavy", return_value=True
+        ), patch.object(
+            module, "find_spec", return_value=object()
+        ), patch.object(
+            module.time, "perf_counter", side_effect=fake_perf_counter
+        ):
+            module.build_runtime_variants(
+                nn.Linear(4, 2),
+                torch.randn(1, 4),
+                runtimes=order,
+                setup_times_out=setup,
+            )
+        return setup
+
+    forward = run(("onnx_int8", "int8"), DummyWrapper)
+    reverse = run(("int8", "onnx_int8"), DummyWrapper)
+    for setup in (forward, reverse):
+        assert setup["onnx_int8"] >= 3000.0
+        assert setup["int8"] < 100.0
+    assert forward["onnx_int8"] == pytest.approx(
+        reverse["onnx_int8"], abs=100.0
+    )
+    alone = run(("int8",), DummyWrapper)
+    assert alone["int8"] >= 3000.0
+    fallback = run(("int8",), FailingWrapper)
+    assert fallback["int8"] < 100.0

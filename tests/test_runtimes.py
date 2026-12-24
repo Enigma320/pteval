@@ -325,6 +325,74 @@ def test_int8_and_onnx_int8_variants_and_drift(tmp_path):
     assert drift["eager"]["max_abs_err"] == 0.0
 
 
+def test_int8_and_onnx_int8_requested_together_use_distinct_engines(tmp_path):
+    from pteval.tools import runtimes as module
+
+    class _FakeORTWrapper(nn.Module):
+        created = []
+
+        def __init__(self, onnx_path, device="cpu"):
+            super().__init__()
+            self.onnx_path = onnx_path
+            self.device = device
+            self._shared_owner = None
+            _FakeORTWrapper.created.append(self)
+
+    conv_model = nn.Sequential(
+        nn.Conv2d(3, 8, 3, padding=1),
+        nn.ReLU(),
+        nn.Conv2d(8, 8, 3, padding=1),
+    )
+    x = torch.randn(1, 3, 8, 8)
+    torch_dynamic_calls = []
+
+    def fake_quantize_torch(model):
+        torch_dynamic_calls.append(model)
+        return nn.Linear(4, 2)
+
+    def fake_export(model, inputs, path, opset=None):
+        del model, inputs, opset
+        with open(path, "w"):
+            pass
+
+    def fake_onnx_quant(src, dst):
+        del src
+        with open(dst, "w"):
+            pass
+
+    with patch.object(
+        module, "ONNXRuntimeWrapper", _FakeORTWrapper
+    ), patch.object(
+        module, "_is_conv_heavy", return_value=True
+    ), patch.object(
+        module, "find_spec", return_value=object()
+    ), patch.object(
+        module, "_export_onnx", side_effect=fake_export
+    ), patch.object(
+        module, "_quantize_onnx_model", side_effect=fake_onnx_quant
+    ), patch.object(
+        module, "_quantize_torch_dynamic", side_effect=fake_quantize_torch
+    ):
+        both = build_runtime_variants(
+            conv_model,
+            x,
+            runtimes=("eager", "int8", "onnx_int8"),
+            onnx_dir=tmp_path / "both",
+        )
+        assert not isinstance(both["int8"], _FakeORTWrapper)
+        assert isinstance(both["onnx_int8"], _FakeORTWrapper)
+        assert len(torch_dynamic_calls) == 1
+
+        alone = build_runtime_variants(
+            conv_model,
+            x,
+            runtimes=("eager", "int8"),
+            onnx_dir=tmp_path / "alone",
+        )
+        assert isinstance(alone["int8"], _FakeORTWrapper)
+        assert len(torch_dynamic_calls) == 1
+
+
 def _fake_compiled_factory():
     class FakeCompiled(nn.Module):
         def __init__(self, inner: nn.Module) -> None:

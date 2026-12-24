@@ -83,6 +83,7 @@ def evaluate_models(
     adaptive_max_warmup:    int = 50,
     adaptive_meta_out:      Optional[Dict[str, Dict[str, Any]]] = None,
     booktabs:               bool = False,
+    bootstrap_seed:         Optional[int] = None,
     ) -> Dict[str, Dict[str, Any]]:
 
     r"""Evaluate PyTorch neural networks for the given model(s) and input(s).
@@ -247,6 +248,9 @@ def evaluate_models(
             Defaults to ``50``.
         booktabs (bool, optional): If ``True`` and exporting LaTeX, use
             booktabs rules. Defaults to ``False``.
+        bootstrap_seed (Optional[int], optional): Bootstrap seed for adaptive
+            latency timing. If ``None``, uses the :func:`get_inference_time`
+            default seed. Defaults to ``None``.
         adaptive_meta_out (Dict[str, Dict[str, Any]], optional): If given and
             ``adaptive_inference=True``, fill this dictionary with per-model
             adaptive timing metadata. Defaults to ``None``.
@@ -335,6 +339,9 @@ def evaluate_models(
         models_inp = None
 
     _tool_kwargs = {"handle_args": False, "auto_unpacking": inputs_auto_unpacking}
+    _adaptive_timing_kwargs = (
+        {} if bootstrap_seed is None else {"bootstrap_seed": bootstrap_seed}
+    )
 
     _cuda_devs = [d for d in resolved_devices if "cuda" in d]
     _gpu_devs = [
@@ -520,7 +527,8 @@ def evaluate_models(
                 min_warmup=adaptive_min_warmup,
                 max_warmup=adaptive_max_warmup,
                 adaptive_meta_out=adaptive_meta_out,
-                use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
+                use_amp=use_amp, amp_dtype=amp_dtype,
+                **_adaptive_timing_kwargs, **_tool_kwargs,
             )
             div, symbol = (1, 'ms')
             if smart_units_format:
@@ -547,7 +555,8 @@ def evaluate_models(
                         min_warmup=adaptive_min_warmup,
                         max_warmup=adaptive_max_warmup,
                         adaptive_meta_out=adaptive_meta_out,
-                        use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
+                        use_amp=use_amp, amp_dtype=amp_dtype,
+                        **_adaptive_timing_kwargs, **_tool_kwargs,
                     )
                     per_dev.append((key, values))
                     if smart_units_format:
@@ -572,7 +581,8 @@ def evaluate_models(
                     min_warmup=adaptive_min_warmup,
                     max_warmup=adaptive_max_warmup,
                     adaptive_meta_out=adaptive_meta_out,
-                    use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
+                    use_amp=use_amp, amp_dtype=amp_dtype,
+                    **_adaptive_timing_kwargs, **_tool_kwargs,
                 )
                 div, symbol = (1, 'ms')
                 if smart_units_format:
@@ -691,7 +701,8 @@ def evaluate_models(
                 min_warmup=adaptive_min_warmup,
                 max_warmup=adaptive_max_warmup,
                 adaptive_meta_out=adaptive_meta_out,
-                use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
+                use_amp=use_amp, amp_dtype=amp_dtype,
+                **_adaptive_timing_kwargs, **_tool_kwargs,
             )
             latency_raw['inf_cpu'] = values
         _store_throughput('throughput_cpu', latency_raw['inf_cpu'])
@@ -713,7 +724,8 @@ def evaluate_models(
                     min_warmup=adaptive_min_warmup,
                     max_warmup=adaptive_max_warmup,
                     adaptive_meta_out=adaptive_meta_out,
-                    use_amp=use_amp, amp_dtype=amp_dtype, **_tool_kwargs,
+                    use_amp=use_amp, amp_dtype=amp_dtype,
+                    **_adaptive_timing_kwargs, **_tool_kwargs,
                 )
                 latency_raw[latency_key] = values
             tp_key = (

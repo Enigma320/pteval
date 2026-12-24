@@ -372,6 +372,158 @@ def test_compare_runtimes_overhead_breakeven_and_offload_forwarding():
     assert out["cosine_sim"]["compile"] == pytest.approx(1.0, abs=1e-6)
 
 
+def test_compare_runtimes_cold_run_for_ort_backed_int8():
+    model = nn.Linear(4, 2)
+    x = torch.randn(2, 4)
+
+    class _FakeORTWrapper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                time.sleep(0.02)
+            return model(*args, **kwargs)
+
+        def close(self):
+            pass
+
+    raw = {
+        "inf_cpu": {
+            "eager": {"mean": 10.0, "std": 0.1, "p50": 10.0},
+            "int8": {"mean": 8.0, "std": 0.1, "p50": 8.0},
+        },
+        "size": {"eager": 256, "int8": 128},
+    }
+
+    fake_ort = _FakeORTWrapper()
+
+    def fake_build(*args, **kwargs):
+        setup_out = kwargs.get("setup_times_out")
+        if setup_out is not None:
+            setup_out.update({"eager": 1.0, "int8": 20.0})
+        return {"eager": model, "int8": fake_ort}
+
+    with patch(
+        "pteval.tools.runtimes.build_runtime_variants", side_effect=fake_build
+    ), patch(
+        "pteval.tools.runtimes.ONNXRuntimeWrapper", _FakeORTWrapper
+    ), patch(
+        "pteval.integrated_evaluation.evaluate_models", return_value=raw
+    ), patch(
+        "pteval.tools.runtimes.get_output_drift", return_value={}
+    ):
+        out = compare_runtimes(
+            model,
+            x,
+            runtimes=("eager", "int8"),
+            frequency=5,
+            skip_first=1,
+            skip_last=1,
+            fancy_print=False,
+        )
+    assert fake_ort.calls == 1
+    assert out["compile_overhead_ms"]["int8"] > 25.0
+
+    def fake_pytorch_build(*args, **kwargs):
+        setup_out = kwargs.get("setup_times_out")
+        if setup_out is not None:
+            setup_out.update({"eager": 1.0, "int8": 20.0})
+        return {"eager": model, "int8": nn.Linear(4, 2)}
+
+    with patch(
+        "pteval.tools.runtimes.build_runtime_variants",
+        side_effect=fake_pytorch_build,
+    ), patch(
+        "pteval.integrated_evaluation.evaluate_models", return_value=raw
+    ), patch(
+        "pteval.tools.runtimes.get_output_drift", return_value={}
+    ):
+        pytorch_out = compare_runtimes(
+            model,
+            x,
+            runtimes=("eager", "int8"),
+            frequency=5,
+            skip_first=1,
+            skip_last=1,
+            fancy_print=False,
+        )
+    assert pytorch_out["compile_overhead_ms"]["int8"] == pytest.approx(20.0)
+
+
+def test_compare_runtimes_warns_when_per_runtime_drift_fails():
+    model = nn.Linear(4, 2)
+    x = torch.randn(2, 4)
+    raw = {
+        "inf_cpu": {
+            "eager": {"mean": 10.0, "std": 0.1, "p50": 10.0},
+            "compile": {"mean": 4.0, "std": 0.1, "p50": 4.0},
+        },
+        "size": {"eager": 256, "compile": 256},
+    }
+
+    def fake_build(*args, **kwargs):
+        return {"eager": model, "compile": copy.deepcopy(model)}
+
+    with patch(
+        "pteval.tools.runtimes.build_runtime_variants", side_effect=fake_build
+    ), patch(
+        "pteval.integrated_evaluation.evaluate_models", return_value=raw
+    ), patch(
+        "pteval.tools.runtimes.get_output_drift",
+        side_effect=RuntimeError("drift boom"),
+    ):
+        with pytest.warns(
+            RuntimeWarning,
+            match="Output drift failed for runtime 'compile'",
+        ):
+            out = compare_runtimes(
+                model,
+                x,
+                runtimes=("eager", "compile"),
+                frequency=5,
+                skip_first=1,
+                skip_last=1,
+                fancy_print=False,
+            )
+    assert "max_abs_err" not in out
+
+
+def test_compare_runtimes_forwards_bootstrap_seed():
+    model = nn.Linear(4, 2)
+    x = torch.randn(2, 4)
+    raw = {
+        "inf_cpu": {
+            "eager": {"mean": 10.0, "std": 0.1, "p50": 10.0},
+            "compile": {"mean": 4.0, "std": 0.1, "p50": 4.0},
+        },
+        "size": {"eager": 256, "compile": 256},
+    }
+
+    def fake_build(*args, **kwargs):
+        return {"eager": model, "compile": copy.deepcopy(model)}
+
+    with patch(
+        "pteval.tools.runtimes.build_runtime_variants", side_effect=fake_build
+    ), patch(
+        "pteval.integrated_evaluation.evaluate_models", return_value=raw
+    ) as eval_mock:
+        compare_runtimes(
+            model,
+            x,
+            runtimes=("eager", "compile"),
+            frequency=5,
+            skip_first=1,
+            skip_last=1,
+            adaptive=True,
+            bootstrap_seed=123,
+            fancy_print=False,
+        )
+    assert eval_mock.call_args.kwargs["bootstrap_seed"] == 123
+
+
 def test_compare_runtimes_setup_overhead_for_torchscript_and_onnx():
     model = nn.Linear(4, 2)
     x = torch.randn(3, 4)

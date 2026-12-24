@@ -1,3 +1,12 @@
+"""Batch-size scaling: OOM-free maximum batch size and batch sweeps.
+
+Finds the largest out-of-memory-free batch size for a model, then measures
+latency, throughput, peak GPU memory, and throughput per GB across a batch
+sweep while keeping the model and input shapes valid.
+
+Key entry points: :func:`get_max_batch_size` and :func:`sweep_batch_sizes`.
+"""
+
 from __future__ import annotations
 
 import warnings

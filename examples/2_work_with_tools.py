@@ -25,9 +25,14 @@ def main():
         "resnet18": tvModels.resnet18(),
     }
 
-    tools.get_count_par_details(
+    par_details = tools.get_count_par_details(
         models, auto_unit=True, max_depth=5, fancy_print=False
     )
+    print("\nParameter details excerpt:")
+    for name, details in par_details.items():
+        print(f"  {name}:")
+        for layer, count in list(details.items())[:5]:
+            print(f"    {layer}: {count}")
 
     print(tools.get_size(models, fancy_print=False))
     print(tools.get_count_par(models, fancy_print=False))
@@ -111,6 +116,7 @@ def main():
         max_runs=20,
         check_every=2,
         bootstrap_resamples=100,
+        bootstrap_seed=42,
         adaptive_meta_out=adaptive_meta,
         fancy_print=False,
     )
@@ -129,6 +135,7 @@ def main():
         max_runs=20,
         check_every=2,
         bootstrap_resamples=100,
+        bootstrap_seed=42,
         fancy_print=False,
     )
     print(

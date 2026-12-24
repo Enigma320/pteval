@@ -1,3 +1,13 @@
+"""Input, model, device, and metric normalization for the tools.
+
+Wraps transformer and multi-input models, rebuilds model containers, and
+standardizes the models, inputs, devices, and metrics that a tool call
+receives.
+
+Key entry points: :class:`model_wrapper`, :func:`model_handler`,
+:func:`input_handler`, and :func:`reconstruct_model`.
+"""
+
 from __future__ import annotations
 
 import inspect

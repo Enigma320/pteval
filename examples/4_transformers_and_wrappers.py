@@ -48,68 +48,71 @@ class DummyTransformer(nn.Module):
         return torch.ones(batch, max_new_tokens, dtype=torch.long)
 
 
-# ---------------------------------------------------------------------------
-print("\n[EXAMPLE 1] Wrapper with a tokenizer and call_generate_attr=True")
-wrapped_generate = model_wrapper(
-    DummyTransformer().eval(),
-    tokenizer=DummyTokenizer(),
-    tokenizer_args={"max_length": 6},
-    model_args={"max_new_tokens": 5},
-    call_generate_attr=True,
-    unpack_inputs=True,
-)
-with torch.no_grad():
-    output = wrapped_generate("hello pteval")
-print("Generated shape:", tuple(output.shape))
-print(
-    "Parameter count:",
-    tools.get_count_par(wrapped_generate, fancy_print=False),
-)
+def main() -> None:
+    # -----------------------------------------------------------------------
+    print("\n[EXAMPLE 1] Wrapper with a tokenizer and call_generate_attr=True")
+    wrapped_generate = model_wrapper(
+        DummyTransformer().eval(),
+        tokenizer=DummyTokenizer(),
+        tokenizer_args={"max_length": 6},
+        model_args={"max_new_tokens": 5},
+        call_generate_attr=True,
+        unpack_inputs=True,
+    )
+    with torch.no_grad():
+        output = wrapped_generate("hello pteval")
+    print("Generated shape:", tuple(output.shape))
+    print(
+        "Parameter count:",
+        tools.get_count_par(wrapped_generate, fancy_print=False),
+    )
 
-# evaluate_models accepts text input and calls the tokenizer inside the wrapper.
-result = evaluate_models(
-    wrapped_generate,
-    inputs="hello pteval",
-    metrics=[metrics.num_par, metrics.inf_cpu],
-    devices="cpu",
-    frequency_inference=6,
-    skip_first_inference=1,
-    skip_last_inference=1,
-)
-print("Result:", result)
+    # evaluate_models accepts text input and calls the tokenizer inside the wrapper.
+    result = evaluate_models(
+        wrapped_generate,
+        inputs="hello pteval",
+        metrics=[metrics.num_par, metrics.inf_cpu],
+        devices="cpu",
+        frequency_inference=6,
+        skip_first_inference=1,
+        skip_last_inference=1,
+    )
+    print("Result:", result)
+
+    # -----------------------------------------------------------------------
+    print("\n[EXAMPLE 2] Hugging Face style mapping input (BatchEncoding)")
+    hf_model = DummyTransformer().eval()
+    tokenizer = DummyTokenizer()
+    encoded = BatchEncoding(tokenizer("hello pteval", max_length=6))
+    print("Input type:", type(encoded).__name__, "keys:", list(encoded.keys()))
+
+    result = evaluate_models(
+        hf_model,
+        inputs=encoded,
+        metrics=[metrics.num_par, metrics.inf_cpu],
+        devices="cpu",
+        frequency_inference=6,
+        skip_first_inference=1,
+        skip_last_inference=1,
+        inputs_auto_unpacking=True,
+    )
+    print("Result:", result)
+
+    # -----------------------------------------------------------------------
+    print("\n[EXAMPLE 3] model_args merge into mapping inputs")
+    wrapped_forward = model_wrapper(
+        DummyTransformer().eval(),
+        unpack_inputs=True,
+        model_args={"attention_mask": torch.ones(1, 6, dtype=torch.long)},
+    )
+    with torch.no_grad():
+        output = wrapped_forward(encoded)
+    print("Forward output shape:", tuple(output.shape))
+
+    # model_args values take precedence over keys in the input mapping.
+    result = tools.get_count_par(wrapped_forward, fancy_print=False)
+    print("Wrapped model parameters:", result)
 
 
-# ---------------------------------------------------------------------------
-print("\n[EXAMPLE 2] Hugging Face style mapping input (BatchEncoding)")
-hf_model = DummyTransformer().eval()
-tokenizer = DummyTokenizer()
-encoded = BatchEncoding(tokenizer("hello pteval", max_length=6))
-print("Input type:", type(encoded).__name__, "keys:", list(encoded.keys()))
-
-result = evaluate_models(
-    hf_model,
-    inputs=encoded,
-    metrics=[metrics.num_par, metrics.inf_cpu],
-    devices="cpu",
-    frequency_inference=6,
-    skip_first_inference=1,
-    skip_last_inference=1,
-    inputs_auto_unpacking=True,
-)
-print("Result:", result)
-
-
-# ---------------------------------------------------------------------------
-print("\n[EXAMPLE 3] model_args merge into mapping inputs")
-wrapped_forward = model_wrapper(
-    DummyTransformer().eval(),
-    unpack_inputs=True,
-    model_args={"attention_mask": torch.ones(1, 6, dtype=torch.long)},
-)
-with torch.no_grad():
-    output = wrapped_forward(encoded)
-print("Forward output shape:", tuple(output.shape))
-
-# model_args values take precedence over keys in the input mapping.
-result = tools.get_count_par(wrapped_forward, fancy_print=False)
-print("Wrapped model parameters:", result)
+if __name__ == "__main__":
+    main()

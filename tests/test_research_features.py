@@ -36,7 +36,7 @@ def test_environment_info_contains_expected_keys_and_is_json_ready():
         "skip_last_runs",
     ):
         assert key in info
-    assert info["pteval_version"] == "1.3.0"
+    assert info["pteval_version"] == "1.3.1"
     assert info["amp_enabled"] is True
     assert info["amp_dtype"] == "bfloat16"
     assert info["timed_runs"] == 20
@@ -164,7 +164,7 @@ def test_json_export_embeds_environment_and_latex_comments_are_optional(tmp_path
     )
     payload = json.loads(out_file.read_text(encoding="utf-8"))
     assert "model_1" in payload
-    assert payload["_environment"]["pteval_version"] == "1.3.0"
+    assert payload["_environment"]["pteval_version"] == "1.3.1"
     assert payload["_environment"]["timed_runs"] == 32
 
     out_tex_no_comments = tmp_path / "result_no_comments.tex"
@@ -191,7 +191,7 @@ def test_json_export_embeds_environment_and_latex_comments_are_optional(tmp_path
         fancy_print=False,
     )
     tex_text = out_tex.read_text(encoding="utf-8")
-    assert "% pteval-environment pteval_version: 1.3.0" in tex_text
+    assert "% pteval-environment pteval_version: 1.3.1" in tex_text
     assert tex_text.index("% pteval-environment") < tex_text.index(r"\begin{tabular}")
 
 

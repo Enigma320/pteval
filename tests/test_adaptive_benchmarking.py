@@ -469,6 +469,7 @@ def test_evaluate_models_forwards_adaptive_flags():
             adaptive_min_runs=8,
             adaptive_max_runs=60,
             adaptive_meta_out=meta,
+            bootstrap_seed=123,
             fancy_print=False,
         )
     assert captured["adaptive"] is True
@@ -476,6 +477,7 @@ def test_evaluate_models_forwards_adaptive_flags():
     assert captured["min_runs"] == 8
     assert captured["max_runs"] == 60
     assert captured["adaptive_meta_out"] is meta
+    assert captured["bootstrap_seed"] == 123
 
 
 def test_evaluate_models_rejects_adaptive_meta_out_with_multiple_devices():
@@ -644,6 +646,7 @@ def test_compare_runtimes_adaptive_metadata_and_export(tmp_path):
             tol=0.02,
             min_runs=8,
             max_runs=60,
+            bootstrap_seed=321,
             include_environment=True,
             export_format="csv",
             export_path=str(export_path),
@@ -653,6 +656,7 @@ def test_compare_runtimes_adaptive_metadata_and_export(tmp_path):
     assert captured["adaptive_tol"] == pytest.approx(0.02)
     assert captured["adaptive_min_runs"] == 8
     assert captured["adaptive_max_runs"] == 60
+    assert captured["bootstrap_seed"] == 321
     assert out["adaptive"]["compile"]["total_runs"] == 30
     environment = out["environment"]
     assert environment["timed_runs"] is None
@@ -800,6 +804,9 @@ def test_eval_adaptive_smoke(tmp_path):
     assert "Adaptive" in md_text
     assert r"\toprule" in tex_text
     assert r"\bottomrule" in tex_text
+    assert r"% Requires \usepackage{graphicx}" in tex_text
+    assert r"\resizebox{\textwidth}{!}{" in tex_text
+    assert tex_text.index(r"\resizebox{") < tex_text.index(r"\begin{tabular}")
     assert all(
         math.isfinite(value)
         for row in payload["ground_truth"]

@@ -1,3 +1,14 @@
+"""Device detection, environment metadata, and placement helpers.
+
+Finds available devices (CPU, CUDA, MPS, XPU), validates device strings, moves
+models and tensors, and collects the hardware and software snapshot that
+benchmarks store.
+
+Key entry points: :func:`get_environment_info`, :func:`mps_available`,
+:func:`require_cuda`, :func:`get_available_devices`, and
+:func:`push_to_device`.
+"""
+
 from __future__ import annotations
 
 import os

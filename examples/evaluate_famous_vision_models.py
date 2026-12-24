@@ -1,4 +1,10 @@
-"""Evaluate several torchvision classification models with ``evaluate_models``."""
+"""Evaluate several torchvision classification models with ``evaluate_models``.
+
+The example uses a modest ``frequency_inference=10`` because it evaluates 11
+models, including large ones such as VGG and DenseNet. On CPU, the full run can
+still take several minutes. Use a CUDA/MPS device or remove some model names
+for a faster check.
+"""
 import torch
 
 from pteval import evaluate_models
@@ -27,7 +33,7 @@ MODEL_NAMES = [
 ]
 
 
-def main():
+def main() -> None:
     b_size = 1
     inputs_224 = torch.randn(b_size, 3, 224, 224)
     inputs_299 = torch.randn(b_size, 3, 299, 299)
@@ -51,7 +57,13 @@ def main():
     print("\nList of models:", list(models_dict.keys()))
     print("\nThe evaluation has begun...\n")
 
-    evaluate_models(models=models_dict, inputs=inputs_dict)
+    evaluate_models(
+        models=models_dict,
+        inputs=inputs_dict,
+        frequency_inference=10,
+        skip_first_inference=2,
+        skip_last_inference=1,
+    )
 
 
 if __name__ == "__main__":

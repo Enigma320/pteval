@@ -12,19 +12,19 @@
 
 *Fair, reproducible, one-call benchmarking for PyTorch models—from legacy research environments to modern hardware.*
 
-## What's new in 1.3.0
+## What's new in 1.3.1
 
-- Adaptive statistical benchmarking: warmup detection, bootstrap CI stopping,
-  and `calibrate_inf_param` for fixed schedules.
-- Stronger statistics: BCa bootstrap intervals, Mann-Whitney and Welch tests,
-  effect sizes, and Holm-Bonferroni adjusted p-values.
-- Release-hardening fixes: correct BCa acceleration sign, one compiled graph
-  for cold and timed runs, safe ONNX CUDA output buffers, and accurate
-  batch-size probing after OOM.
-- New single-machine paper benchmark suite under `benchmarks/`.
+- Benchmark fixes: per-fixed-run wall-clock speedups, device-aware paper-suite
+  profiles, FP16/BF16 prescreening, FP32 MACs/FLOPs measurement, scaling OOM
+  and VRAM fields, and strict significant-win counting.
+- Runtime fixes: ONNX setup timing is charged only to real ONNX Runtime
+  wrappers, and output drift checks stage models one at a time.
+- Added fail-fast device validation to the scaling runner.
+- Includes all 1.3.0 features: adaptive statistical benchmarking, stronger
+  statistics, release-hardening fixes, and the paper benchmark suite.
 
 See [CHANGELOG.md](CHANGELOG.md) and the
-[1.3.0 release notes](https://github.com/Enigma320/pteval/releases/tag/v1.3.0).
+[1.3.1 release notes](https://github.com/Enigma320/pteval/releases/tag/v1.3.1).
 
 ## Introduction
 
@@ -62,7 +62,7 @@ pip install pteval
 Install a specific version:
 
 ```bash
-pip install pteval==1.3.0
+pip install pteval==1.3.1
 ```
 
 PyPI page: https://pypi.org/project/pteval/
@@ -528,7 +528,7 @@ If you use `pteval` in your research or engineering benchmarks, please cite it:
   author  = {Amjadi Kolour, Mahdi},
   title   = {pteval: A PyTorch Model Evaluation Toolkit},
   url     = {https://github.com/Enigma320/pteval},
-  version = {1.3.0},
+  version = {1.3.1},
   year    = {2026}
 }
 ```

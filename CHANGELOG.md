@@ -4,6 +4,23 @@ All notable changes to pteval are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-24
+
+### Fixed
+
+- Adaptive summaries now store wall-clock speedup per fixed-run schedule, so
+  merged Table 4 rows match their reference fixed N.
+- The paper suite now uses `fp32` matrix precision, device-specific runtime
+  profiles, and the correct MPS availability field.
+- The matrix runner measures MACs and FLOPs on FP32 before precision casting,
+  prescreens CPU FP16 and unsupported CUDA BF16, and remembers host-level
+  runtime failures across cells.
+- Scaling merges now show `>=cap` search limits plus peak VRAM and
+  throughput-per-GB columns. Significant wins require speedup above 1.0.
+- The scaling runner validates `--device` before running.
+- ONNX setup timing is charged only to variants that use ONNX Runtime, and
+  output drift checks stage reference and candidate models one at a time.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added
@@ -86,5 +103,6 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - First public release: parameters, FLOPs, MACs, size, GPU memory, latency,
   and evaluation tables.
 
+[1.3.1]: https://github.com/Enigma320/pteval/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Enigma320/pteval/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Enigma320/pteval/compare/v1.1.0...v1.2.0

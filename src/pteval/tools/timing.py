@@ -1,3 +1,14 @@
+"""Latency and throughput timing engine.
+
+Times one forward pass per model, filters outliers, and reports mean, standard
+deviation, percentiles, confidence intervals, throughput, and wall-clock
+timing. Supports adaptive warmup, bootstrap CI early stopping, AMP, and
+conversion of adaptive results into fixed run counts.
+
+Key entry points: :func:`get_inference_time`, :func:`get_throughput`,
+:func:`calibrate_inf_param`, and :class:`ExecutionTimer`.
+"""
+
 from __future__ import annotations
 
 import threading

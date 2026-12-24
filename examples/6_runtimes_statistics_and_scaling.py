@@ -6,6 +6,8 @@ ONNX Runtime) are added only when their packages are available.
 import copy
 import importlib.util
 import json
+import os
+import tempfile
 
 import torch
 import torch.nn as nn
@@ -15,6 +17,7 @@ from pteval import (
     compare_models,
     compare_runtimes,
     get_environment_info,
+    get_flops,
     get_max_batch_size,
     get_output_drift,
     sweep_batch_sizes,
@@ -225,6 +228,46 @@ def main() -> None:
             f"throughput={point.get('throughput_samples_per_s')} "
             f"tail_ratio={point.get('tail_ratio')}"
         )
+
+    print("\n[8] get_flops with the native PyTorch backend")
+    # backend="torch" needs PyTorch >= 2.1.
+    if importlib.util.find_spec("torch.utils.flop_counter") is not None:
+        try:
+            flops = get_flops(model, x, backend="torch", fancy_print=False)
+        except Exception as exc:
+            print(f"  Native FLOPs unavailable: {type(exc).__name__}: {exc}")
+        else:
+            print(f"  {flops}")
+    else:
+        print("  Skipped: native FLOPs need PyTorch >= 2.1.")
+
+    print("\n[9] Adaptive compare_runtimes with booktabs LaTeX export")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        latex_path = os.path.join(tmp_dir, "runtime_comparison.tex")
+        adaptive_result = compare_runtimes(
+            model,
+            x,
+            runtimes=("eager", "torchscript"),
+            device="cpu",
+            adaptive=True,
+            tol=0.05,
+            min_warmup=2,
+            max_warmup=10,
+            warmup_window=2,
+            min_runs=6,
+            max_runs=20,
+            bootstrap_seed=42,
+            compute_significance=True,
+            export_format="latex",
+            export_path=latex_path,
+            booktabs=True,
+            fancy_print=False,
+        )
+        print("  adaptive:", adaptive_result.get("adaptive"))
+        print("  p_value_adj:", adaptive_result.get("p_value_adj"))
+        with open(latex_path, encoding="utf-8") as file:
+            excerpt = "".join(file.readlines()[:12])
+        print("  LaTeX excerpt:\n" + excerpt, end="")
 
 
 if __name__ == "__main__":

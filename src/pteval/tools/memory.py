@@ -1,3 +1,12 @@
+"""GPU memory measurement for models and inputs.
+
+Measures the CUDA memory that a model and one forward pass need, with optional
+peak tracking and AMP contexts. Out-of-memory failures are classified so a
+failed measurement returns a tag instead of raising.
+
+Key entry points: :func:`get_gpu_mem_usage`.
+"""
+
 from __future__ import annotations
 
 import warnings
@@ -81,9 +90,9 @@ def get_gpu_mem_usage(
         one device, raise ``ValueError``.
 
     Examples:
-        >>> get_gpu_mem_usage(nn.Linear(5, 20), fancy_print=False)
+        >>> get_gpu_mem_usage(nn.Linear(5, 20), fancy_print=False)  # doctest: +SKIP
         {'model_1': 1024}
-        >>> get_gpu_mem_usage(nn.Linear(5, 20), torch.randn(10, 5), peak=True, fancy_print=False)
+        >>> get_gpu_mem_usage(nn.Linear(5, 20), torch.randn(10, 5), peak=True, fancy_print=False)  # doctest: +SKIP
         {'model_1': 3072}
     """
     if not torch.cuda.is_available():

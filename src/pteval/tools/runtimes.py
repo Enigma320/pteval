@@ -1,3 +1,14 @@
+"""Runtime comparison across eager, compiled, scripted, and ONNX engines.
+
+Builds and times runtime variants of one model, compares each variant with the
+eager baseline, and reports speedup, build overhead, breakeven runs, output
+drift, and significance. Wraps ONNX Runtime sessions as PyTorch modules so the
+timing tools can measure them.
+
+Key entry points: :func:`compare_runtimes`, :func:`build_runtime_variants`,
+:func:`get_output_drift`, and :class:`ONNXRuntimeWrapper`.
+"""
+
 from __future__ import annotations
 
 import copy
@@ -305,6 +316,16 @@ class ONNXRuntimeWrapper(nn.Module):
         RuntimeError: If CUDA is requested but ``CUDAExecutionProvider`` is
             not available, or if export fails.
         ValueError: If no source model or path is given.
+
+    Examples:
+        >>> import torch
+        >>> import torch.nn as nn
+        >>> model = nn.Linear(4, 2)
+        >>> wrapper = ONNXRuntimeWrapper(model, torch.randn(1, 4))  # doctest: +SKIP
+        >>> output = wrapper(torch.randn(1, 4))  # doctest: +SKIP
+        >>> output.shape  # doctest: +SKIP
+        torch.Size([1, 2])
+        >>> wrapper.close()  # doctest: +SKIP
     """
 
     def __init__(
@@ -741,8 +762,10 @@ def build_runtime_variants(
     - ``'bf16'``: autocast with ``torch.bfloat16``.
     - ``'int8'``: dynamic INT8 quantization (CPU only). Models with more
       ``Conv2d`` parameters than ``Linear`` parameters use ONNX Runtime
-      quantization when ``onnx`` and ``onnxruntime`` are installed; other
-      models use PyTorch ``quantize_dynamic``.
+      quantization when ``onnx`` and ``onnxruntime`` are installed and
+      ``'onnx_int8'`` is not also requested; other models use PyTorch
+      ``quantize_dynamic``. Requesting both ``'int8'`` and ``'onnx_int8'``
+      compares the PyTorch and ONNX Runtime quantized engines.
     - ``'onnx'``: FP32 ONNX export in :class:`ONNXRuntimeWrapper`.
     - ``'onnx_int8'``: dynamic INT8 ONNX export in
       :class:`ONNXRuntimeWrapper`.
@@ -774,11 +797,12 @@ def build_runtime_variants(
             Defaults to ``None`` (PyTorch default).
         setup_times_out (Dict[str, float], optional): Mapping filled with the
             wall-clock build time in milliseconds of each requested runtime.
-            The ONNX export runs once and its duration is charged to every
-            ONNX-derived runtime (``'onnx'``, ``'onnx_int8'``, and ORT-backed
-            ``'int8'``), so the reported overhead does not depend on runtime
-            order. Quantization time is charged to the runtime that triggers
-            it. Defaults to ``None`` (no timing).
+            The ONNX export and dynamic quantization run once, and their
+            durations are charged to every ONNX-derived runtime that actually
+            instantiates ONNXRuntimeWrapper (``'onnx'``, ``'onnx_int8'``, and
+            ORT-backed ``'int8'``), so the reported overhead does not depend on
+            runtime order. PyTorch ``int8`` fallback is not charged ONNX setup
+            costs. Defaults to ``None`` (no timing).
 
     Returns:
         Dict[str, nn.Module]: Runtime name to model variant. The return type
@@ -839,6 +863,7 @@ def build_runtime_variants(
     wants_onnx = any(name in runtime_list for name in ("onnx", "onnx_int8"))
     use_ort_for_int8 = (
         "int8" in runtime_list
+        and "onnx_int8" not in runtime_list
         and base_input is not None
         and _is_conv_heavy(baseline)
         and find_spec("onnx") is not None
@@ -867,6 +892,7 @@ def build_runtime_variants(
         onnx_fp32_path: Optional[str] = None
         onnx_int8_path: Optional[str] = None
         onnx_export_ms = 0.0
+        onnx_quant_ms = 0.0
 
         def _ensure_onnx_fp32() -> str:
             nonlocal onnx_fp32_path, onnx_export_ms
@@ -882,10 +908,15 @@ def build_runtime_variants(
             return onnx_fp32_path
 
         def _ensure_onnx_int8() -> str:
-            nonlocal onnx_int8_path
+            nonlocal onnx_int8_path, onnx_quant_ms
             if onnx_int8_path is None:
                 onnx_int8_path = os.path.join(work_dir, "model_int8.onnx")
-                _quantize_onnx_model(_ensure_onnx_fp32(), onnx_int8_path)
+                fp32_path = _ensure_onnx_fp32()
+                quant_start = time.perf_counter()
+                _quantize_onnx_model(fp32_path, onnx_int8_path)
+                onnx_quant_ms = (
+                    time.perf_counter() - quant_start
+                ) * 1000.0
             return onnx_int8_path
 
         def _register_cleanup(
@@ -895,9 +926,11 @@ def build_runtime_variants(
                 wrapper._shared_owner = owned_dir
             return wrapper
 
+        runtime_onnx_usage: Dict[str, Optional[str]] = {}
         for runtime in runtime_list:
             setup_start = time.perf_counter()
             export_before = onnx_export_ms
+            quant_before = onnx_quant_ms
             if runtime == "eager":
                 variants[runtime] = copy.deepcopy(baseline)
             elif runtime == "compile":
@@ -948,6 +981,7 @@ def build_runtime_variants(
                         variants[runtime] = _quantize_torch_dynamic(baseline)
                     else:
                         variants[runtime] = _register_cleanup(wrapper)
+                        runtime_onnx_usage[runtime] = "int8"
                 else:
                     variants[runtime] = _quantize_torch_dynamic(baseline)
             else:
@@ -955,25 +989,31 @@ def build_runtime_variants(
                     wrapper = ONNXRuntimeWrapper(
                         _ensure_onnx_fp32(), device=str(torch_dev)
                     )
+                    runtime_onnx_usage[runtime] = "fp32"
                 else:
                     wrapper = ONNXRuntimeWrapper(
                         _ensure_onnx_int8(), device=str(torch_dev)
                     )
+                    runtime_onnx_usage[runtime] = "int8"
                 variants[runtime] = _register_cleanup(wrapper)
             if setup_times_out is not None:
                 own_export_ms = onnx_export_ms - export_before
+                own_quant_ms = onnx_quant_ms - quant_before
                 setup_times_out[runtime] = (
-                    time.perf_counter() - setup_start
-                ) * 1000.0 - own_export_ms
-        if setup_times_out is not None and onnx_export_ms > 0.0:
-            onnx_derived = ["onnx", "onnx_int8"]
-            if use_ort_for_int8:
-                onnx_derived.append("int8")
-            for name in onnx_derived:
-                if name in setup_times_out:
-                    setup_times_out[name] = (
-                        max(0.0, setup_times_out[name]) + onnx_export_ms
-                    )
+                    (time.perf_counter() - setup_start) * 1000.0
+                    - own_export_ms
+                    - own_quant_ms
+                )
+        if setup_times_out is not None:
+            for name, usage in runtime_onnx_usage.items():
+                if name not in setup_times_out or usage is None:
+                    continue
+                overhead_ms = onnx_export_ms
+                if usage == "int8":
+                    overhead_ms += onnx_quant_ms
+                setup_times_out[name] = (
+                    max(0.0, setup_times_out[name]) + overhead_ms
+                )
     except BaseException:
         if owned_dir is not None:
             owned_dir.cleanup()
@@ -1163,50 +1203,62 @@ def get_output_drift(
                 name: normalized_inputs[name] for name in cand_map
             }
 
-    records = []
-    for model_obj in [reference, *cand_map.values()]:
-        records.append(
-            (model_obj, model_obj.training, get_model_device(model_obj))
-        )
-    try:
-        for model_obj, _, _ in records:
+    def _restore_model(
+        model_obj: nn.Module,
+        prev_training: bool,
+        orig_device: Any,
+    ) -> None:
+        if orig_device is not None:
+            try:
+                model_obj.to(orig_device)
+            except RuntimeError as restore_err:
+                if classify_pt_error(restore_err) == "OutOfMem":
+                    warnings.warn(
+                        "Could not restore a model after output drift "
+                        f"comparison to {orig_device} due to CUDA OOM; "
+                        "left on CPU.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    model_obj.cpu()
+                else:
+                    raise
+        model_obj.train(prev_training)
+
+    def _run_single(
+        model_obj: nn.Module, model_input: Any
+    ) -> torch.Tensor:
+        prev_training = model_obj.training
+        orig_device = get_model_device(model_obj)
+        try:
             model_obj.to(torch_dev)
             model_obj.eval()
-        ref_inp = push_to_device(reference_input, torch_dev)
-        with torch.no_grad():
-            ref_tensor = _extract_primary_tensor(reference(ref_inp)).detach().cpu()
-        del ref_inp
+            model_inp = push_to_device(model_input, torch_dev)
+            try:
+                with torch.no_grad():
+                    return (
+                        _extract_primary_tensor(model_obj(model_inp))
+                        .detach()
+                        .cpu()
+                    )
+            finally:
+                del model_inp
+        finally:
+            _restore_model(model_obj, prev_training, orig_device)
+            if torch_dev.type == "cuda":
+                torch.cuda.empty_cache()
+
+    try:
+        ref_tensor = _run_single(reference, reference_input)
         drift: Dict[str, Dict[str, float]] = {}
         for name, candidate in cand_map.items():
-            cand_inp = push_to_device(
-                inputs if candidate_inputs is None else candidate_inputs[name],
-                torch_dev,
+            cand_input = (
+                inputs if candidate_inputs is None else candidate_inputs[name]
             )
-            with torch.no_grad():
-                cand_tensor = (
-                    _extract_primary_tensor(candidate(cand_inp)).detach().cpu()
-                )
-            del cand_inp
+            cand_tensor = _run_single(candidate, cand_input)
             drift[name] = _compute_drift(ref_tensor, cand_tensor)
         return drift
     finally:
-        for model_obj, prev_training, orig_device in records:
-            if orig_device is not None:
-                try:
-                    model_obj.to(orig_device)
-                except RuntimeError as restore_err:
-                    if classify_pt_error(restore_err) == "OutOfMem":
-                        warnings.warn(
-                            "Could not restore a model after output drift "
-                            f"comparison to {orig_device} due to CUDA OOM; "
-                            "left on CPU.",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                        model_obj.cpu()
-                    else:
-                        raise
-            model_obj.train(prev_training)
         if torch_dev.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -1249,6 +1301,7 @@ def compare_runtimes(
     min_warmup: int = 5,
     max_warmup: int = 50,
     booktabs: bool = False,
+    bootstrap_seed: Optional[int] = None,
     **kwargs: Any,
 ) -> Dict[str, Dict[str, Any]]:
     r"""Benchmark and compare PyTorch runtime variants of one model.
@@ -1265,11 +1318,14 @@ def compare_runtimes(
       pass, minus the steady-state latency.
     - ``'onnx_int8'``: ONNX export, dynamic quantization, and session creation
       plus the first cold forward pass, minus the steady-state latency.
-    - ``'int8'``: quantization build time.
+    - ``'int8'``: quantization build time. When ``'int8'`` uses ONNX Runtime,
+      this also includes the first cold forward pass minus the steady-state
+      latency, like ``'onnx_int8'``.
 
     ``compile_overhead_ms`` is ``None`` for runtimes whose setup is not timed,
     when the cold run failed, or when a cold run for ``'compile'``, ``'onnx'``,
-    or ``'onnx_int8'`` hits CUDA OOM under ``ignore_oom=True``. In the OOM
+    ``'onnx_int8'``, or ORT-backed ``'int8'`` hits CUDA OOM under
+    ``ignore_oom=True``. In the OOM
     case a ``RuntimeWarning`` is issued and ``compile_overhead_ms[name]``
     stays ``None``. ``breakeven_runs`` divides that overhead by the latency
     gap to ``'eager'``. Both terms use the same location estimator: the p50
@@ -1305,9 +1361,11 @@ def compare_runtimes(
             to ``10``.
         skip_last (int, optional): Final runs skipped. Defaults to ``2``.
         z_scores_t (float, optional): Z-score threshold for outlier removal
-            before latency statistics. The optional Welch t-test uses all
-            post-warmup runs without outlier trimming, like
-            :func:`compare_models`. Must be ``>= 0``. Defaults to ``2.5``.
+            before latency statistics. The optional significance tests,
+            Welch's t-test (means) and the Mann-Whitney U test
+            (distributions), use all post-warmup runs without outlier
+            trimming, like :func:`compare_models`. Must be ``>= 0``.
+            Defaults to ``2.5``.
         precision (int, optional): Decimal places for printed and exported
             values. Defaults to ``tools_cfg.precision``.
         compile_mode (str, optional): ``mode`` for ``torch.compile``. Defaults
@@ -1367,6 +1425,9 @@ def compare_runtimes(
             ``50``.
         booktabs (bool, optional): If ``True`` and exporting LaTeX, use
             booktabs rules. Defaults to ``False``.
+        bootstrap_seed (Optional[int], optional): Seed for adaptive bootstrap
+            timing. If ``None``, the :func:`get_inference_time` default seed is
+            used. Defaults to ``None``.
         **kwargs (Any): Extra options filled by ``@auto_update_defaults``.
 
     Returns:
@@ -1476,6 +1537,8 @@ def compare_runtimes(
             for name in ("compile", "onnx", "onnx_int8")
             if name in variants
         ]
+        if isinstance(variants.get("int8"), ONNXRuntimeWrapper):
+            cold_runtimes.append("int8")
         if cold_runtimes:
             sample_input = push_to_device(base_input, torch_dev)
             ignore_oom = kwargs.get("ignore_oom", tools_cfg.ignore_oom)
@@ -1550,6 +1613,7 @@ def compare_runtimes(
             adaptive_min_warmup=min_warmup,
             adaptive_max_warmup=max_warmup,
             adaptive_meta_out=adaptive_meta,
+            bootstrap_seed=bootstrap_seed,
             fancy_print=False,
         )
 
@@ -1705,7 +1769,12 @@ def compare_runtimes(
                                 device=torch_dev,
                             )
                         )
-                    except Exception:
+                    except Exception as exc:
+                        warnings.warn(
+                            f"Output drift failed for runtime '{name}': {exc}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                         drift[name] = {}
                 if "eager" in drift_candidates and "eager" not in drift:
                     try:
@@ -1717,7 +1786,13 @@ def compare_runtimes(
                                 device=torch_dev,
                             )
                         )
-                    except Exception:
+                    except Exception as exc:
+                        warnings.warn(
+                            "Output drift failed for runtime 'eager': "
+                            f"{exc}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                         drift["eager"] = {}
         drift_keys = set()
         for entry in drift.values():

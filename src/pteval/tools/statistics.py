@@ -1,3 +1,12 @@
+"""Statistical comparison of models with significance tests.
+
+Times several models on the same input and compares each one with the baseline
+using Welch's t-test or the Mann-Whitney U test, with Holm-Bonferroni
+correction and effect sizes. Supports adaptive warmup and bootstrap stopping.
+
+Key entry points: :func:`compare_models`.
+"""
+
 from __future__ import annotations
 
 import math

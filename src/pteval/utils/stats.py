@@ -1,3 +1,10 @@
+"""Statistical and unit helpers used by the timing and comparison tools.
+
+Provides p-value correction, outlier removal, confidence intervals, bootstrap
+resampling, Welch and Mann-Whitney tests, warmup-stability checks, and derived
+metrics such as effective GFLOPs, throughput per GB, and tail ratio.
+"""
+
 from __future__ import annotations
 
 import math

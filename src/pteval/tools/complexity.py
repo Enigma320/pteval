@@ -1,3 +1,14 @@
+"""Model complexity metrics: parameters, size, MACs, and FLOPs.
+
+Computes per-model parameter counts, storage size in bytes, multiply-accumulate
+operations, and floating-point operations for one forward pass. Uses
+``calflops``, ``thop``, or PyTorch's native FLOP counter, and restores each
+model's training mode and buffers after profiling.
+
+Key entry points: :func:`get_count_par`, :func:`get_count_par_details`,
+:func:`get_size`, :func:`get_macs`, and :func:`get_flops`.
+"""
+
 from __future__ import annotations
 
 import warnings
@@ -260,10 +271,10 @@ def get_macs(
         injected by ``thop.profile`` are automatically removed after measurement so
         subsequent calls to :func:`get_size` or ``state_dict()`` remain unaffected.
 
-    .. seealso::
-        :func:`get_flops` for Floating-Point Operations (FLOPs) calculation
-        :func:`get_count_par` for parameter counting
-        :func:`get_size` for model storage size
+    See Also:
+        :func:`get_flops`: Floating-Point Operations (FLOPs) calculation.
+        :func:`get_count_par`: Parameter counting.
+        :func:`get_size`: Model storage size.
 
     Args:
         models (Union[Dict[str, nn.Module], List[nn.Module], nn.Module]):
@@ -299,7 +310,7 @@ def get_macs(
         ...     nn.ReLU(),
         ... )
         >>> x = torch.randn(1, 8, 48, 48)
-        >>> get_macs(model, x, fancy_print=False)
+        >>> get_macs(model, x, fancy_print=False)  # doctest: +SKIP
         {'model_1': 2539200}
 
     References:
@@ -439,10 +450,10 @@ def get_flops(
     temporarily switched to evaluation mode under ``torch.no_grad()``, and its
     original training mode is restored after profiling.
 
-    .. seealso::
-        :func:`get_macs` for Multiply-Accumulate Operations (MACs) calculation
-        :func:`get_count_par` for parameter counting
-        :func:`get_size` for model storage size
+    See Also:
+        :func:`get_macs`: Multiply-Accumulate Operations (MACs) calculation.
+        :func:`get_count_par`: Parameter counting.
+        :func:`get_size`: Model storage size.
 
     Args:
         models (Union[Dict[str, nn.Module], List[nn.Module], nn.Module]):
@@ -482,7 +493,7 @@ def get_flops(
         ...     nn.ReLU(),
         ... )
         >>> x = torch.randn(1, 8, 48, 48)
-        >>> get_flops(model, x, fancy_print=False)
+        >>> get_flops(model, x, fancy_print=False)  # doctest: +SKIP
         {'model_1': 5112256}
 
     References:
