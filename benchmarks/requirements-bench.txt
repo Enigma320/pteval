@@ -1,0 +1,3 @@
+# Optional benchmark-only plotting dependencies.
+# The benchmark runners, table builders, and merge_results.py do not need these.
+matplotlib

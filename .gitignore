@@ -21,8 +21,11 @@ codebase.txt
 mypythonlib/__pycache__/
 todo_file
 
-# Local benchmark scripts and results (never commit or upload)
-benchmarks/
+# Local benchmark results (never commit or upload)
+benchmarks/results/
+benchmarks/results_*/
+benchmarks/**/*.json
+benchmarks/**/*.zip
 
 
 
