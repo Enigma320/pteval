@@ -103,6 +103,13 @@ results = evaluate_models(model, inputs=x)
 {'num_par': {'model_1': 480}, 'inf_cpu': {'model_1': '0.123±0.004'}, ...}
 ```
 
+Run the complete end-to-end script with one model, selected metrics, and
+result printing:
+
+```bash
+python examples/quickstart.py
+```
+
 Select metrics and devices:
 
 ```python
@@ -496,6 +503,7 @@ See `examples/4_transformers_and_wrappers.py` for a runnable walkthrough.
 
 ## Examples
 
+- `examples/quickstart.py`: end-to-end quickstart with one model.
 - `examples/1_basic_usage.py`: basic `evaluate_models` usage.
 - `examples/2_work_with_tools.py`: individual tool functions.
 - `examples/3_advanced_features.py`: AMP, export, peak memory, timers, and

@@ -215,6 +215,7 @@ See ``examples/4_transformers_and_wrappers.py`` for a runnable walkthrough.
 Examples
 --------
 
+- ``examples/quickstart.py``: end-to-end quickstart with one model.
 - ``examples/1_basic_usage.py``: basic ``evaluate_models`` usage.
 - ``examples/2_work_with_tools.py``: individual tool functions.
 - ``examples/3_advanced_features.py``: AMP, export, peak memory, timers, and
@@ -223,4 +224,6 @@ Examples
   Hugging Face-style inputs.
 - ``examples/5_throughput_percentiles_and_export.py``: throughput,
   percentiles, AMP comparison, and LaTeX/Markdown/JSON export.
+- ``examples/6_runtimes_statistics_and_scaling.py``: runtime variants,
+  statistical comparison, output drift, and batch-size scaling.
 - ``examples/evaluate_famous_vision_models.py``: evaluate torchvision models.

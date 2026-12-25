@@ -1,37 +1,80 @@
 Quick start
 ===========
 
-Evaluate a model
-----------------
+Run the end-to-end example
+--------------------------
 
-Use :func:`~pteval.integrated_evaluation.evaluate_models` to measure metrics
-for one or many models.
-It prints a table and returns a dictionary keyed by metric name.
+This walkthrough benchmarks one model in a few lines. The complete runnable
+script is ``examples/quickstart.py``.
+
+1. Install pteval:
+
+.. code-block:: bash
+
+   pip install pteval
+
+2. Save this script as ``quickstart.py`` and run it with
+   ``python quickstart.py``:
 
 .. code-block:: python
 
    import torch
    import torch.nn as nn
+
    from pteval import evaluate_models
 
+   # 1. Define a small model and a dummy input.
    model = nn.Sequential(
        nn.Conv2d(3, 16, 3),
-       nn.BatchNorm2d(16),
        nn.ReLU(),
+       nn.AdaptiveAvgPool2d(1),
+       nn.Flatten(),
+       nn.Linear(16, 10),
    )
-   x = torch.randn(1, 3, 32, 32)
+   x = torch.randn(8, 3, 32, 32)
 
-   results = evaluate_models(model, inputs=x)
+   # 2. Benchmark it with one call. This prints a table.
+   results = evaluate_models(
+       model,
+       inputs=x,
+       metrics=["num_par", "size", "inf_cpu"],
+       devices="cpu",
+       frequency_inference=15,
+       skip_first_inference=3,
+       skip_last_inference=2,
+       smart_units_format=False,
+   )
 
-The result has one inner dictionary per metric:
+   # 3. Read the values from the returned dictionary.
+   print("Parameters:", results["num_par"]["model_1"])
+   print("Latency (ms):", results["inf_cpu"]["model_1"])
+   print("Size (bytes):", results["size"]["model_1"])
+
+3. :func:`~pteval.integrated_evaluation.evaluate_models` prints a table:
+
+.. code-block:: text
+
+   ********************************************************************
+   Model           |num_par         |Size(B, IEC)    |inf_cpu(ms)     |
+   --------------------------------------------------------------------
+   model_1         |618             |2472            |0.273±0.014     |
+   ********************************************************************
+
+   Timing values vary by machine.
+
+4. The call also returns a dictionary keyed by metric name:
 
 .. code-block:: python
 
    {
-       'num_par': {'model_1': 480},
-       'inf_cpu': {'model_1': '0.123±0.004'},
-       ...
+       'num_par': {'model_1': 618},
+       'size': {'model_1': 2472},
+       'inf_cpu': {'model_1': '0.273±0.014'},
    }
+
+Each inner dictionary is keyed by model name. A latency value is a string
+with the mean and standard deviation in milliseconds. The script prints the
+three values at the end.
 
 Select metrics and devices
 --------------------------
