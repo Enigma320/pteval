@@ -4,6 +4,24 @@ All notable changes to pteval are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-26
+
+### Added
+
+- `examples/quickstart.py`, an end-to-end script that benchmarks one model
+  with `evaluate_models` and prints the results.
+- A four-step quickstart walkthrough in `docs/quickstart.rst`.
+
+### Changed
+
+- `README.md` tool list and docstrings now match the code: `get_flops` uses
+  `calflops` or native PyTorch >= 2.1 `FlopCounterMode`, `compare_models`
+  reports Mann-Whitney U, Holm-Bonferroni adjusted p-values, and effect sizes,
+  `get_max_batch_size` uses exponential probing then binary search, and
+  `compare_runtimes` lists adjusted significance keys and drift keys.
+- `get_inference_time` docstring now states the L2 flush buffer size as
+  `max(32 MiB, 2 * L2_cache_size)` and notes the adaptive percentile keys.
+
 ## [1.3.1] - 2026-12-24
 
 ### Fixed
@@ -103,6 +121,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - First public release: parameters, FLOPs, MACs, size, GPU memory, latency,
   and evaluation tables.
 
+[1.3.2]: https://github.com/Enigma320/pteval/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/Enigma320/pteval/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Enigma320/pteval/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Enigma320/pteval/compare/v1.1.0...v1.2.0
