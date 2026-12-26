@@ -107,7 +107,8 @@ def get_max_batch_size(
     fancy_print: bool = tools_cfg.fancy_print,
     **kwargs: Any,
 ) -> Dict[str, Union[int, str]]:
-    r"""Find the largest OOM-free batch size for each model by binary search.
+    r"""Find the largest OOM-free batch size for each model by exponential
+    probing followed by binary search.
 
     The function probes forward passes with resized inputs. It grows the
     leading dimension of each input tensor by repeating samples when the

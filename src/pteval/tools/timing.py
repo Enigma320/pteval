@@ -210,10 +210,10 @@ def get_inference_time(
         z_scores_t (float, optional): Z-score threshold for outlier removal
             before mean and standard deviation. Must be ``>= 0``. Percentiles
             are not filtered. Defaults to ``2.5``.
-        flush_l2_cache (bool, optional): If ``True`` on CUDA, touch a 32 MiB
-            zeroed tensor before each timed event to flush the L2 cache for
-            cold-cache measurements. Ignored on non-CUDA devices with a
-            warning. Defaults to ``False``.
+        flush_l2_cache (bool, optional): If ``True`` on CUDA, touch a zeroed
+            tensor of ``max(32 MiB, 2 * L2_cache_size)`` bytes before each
+            timed event to flush the L2 cache for cold-cache measurements.
+            Ignored on non-CUDA devices with a warning. Defaults to ``False``.
         return_raw_nums (bool, optional): If ``True``, return raw per-run times
             in milliseconds as a list. Z-score outlier removal with
             ``z_scores_t`` still applies; pass ``z_scores_t=float('inf')`` to
@@ -272,8 +272,10 @@ def get_inference_time(
             dict with ``mean``, ``std``, ``ci95_low``, ``ci95_high``, ``p50``,
             ``p95``, and ``p99`` values in milliseconds. Percentiles use all
             post-warmup samples before outlier filtering. The 95% confidence
-            interval is for the mean of the filtered samples. Defaults to
-            ``False``.
+            interval is for the mean of the filtered samples. With
+            ``adaptive=True``, the dict also has ``ci_low_ms``,
+            ``ci_high_ms``, ``bootstrap_ci_low``, and ``bootstrap_ci_high``
+            for the adaptive bootstrap interval. Defaults to ``False``.
         offload_per_iter (Optional[bool], optional): Controls CUDA offloading
             between iterations. If ``None``, offload only when the device is
             CUDA and more than one model is timed. If ``True`` and CUDA is

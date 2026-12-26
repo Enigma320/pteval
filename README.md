@@ -136,14 +136,14 @@ tools.get_count_par(model, trainable_only=False)
 tools.get_count_par_details(model)         # per-layer table
 tools.get_size(model, include_buffers=True)
 tools.get_macs(model, x)                   # needs calflops or thop
-tools.get_flops(model, x)                  # needs calflops
+tools.get_flops(model, x)                  # calflops or native PyTorch >= 2.1
 tools.get_gpu_mem_usage(model, x, peak=True)          # needs CUDA
 tools.get_inference_time(model, x)         # (mean, std) in ms
 tools.get_inference_time(model, x, adaptive=True)  # adaptive warmup + CI stop
 tools.calibrate_inf_param(model, x)        # recommend fixed skip/frequency settings
 tools.get_throughput(model, x)             # samples/second
 tools.get_environment_info()               # reproducibility metadata
-tools.compare_models(models, inputs)       # 95% CI and Welch t-test
+tools.compare_models(models, inputs)       # CI, Welch/Mann-Whitney, effect sizes
 tools.get_max_batch_size(model, x)         # largest OOM-free batch size
 tools.sweep_batch_sizes(model, x)          # latency/throughput per batch
 tools.compare_runtimes(model, x)           # eager vs compile, AMP, INT8, ONNX
@@ -155,18 +155,18 @@ tools.compare_runtimes(model, x)           # eager vs compile, AMP, INT8, ONNX
 | `get_count_par_details` | Parameters per layer | - |
 | `get_size` | Storage size in bytes | - |
 | `get_macs` | Multiply-accumulate operations | `calflops` or `thop` |
-| `get_flops` | Floating-point operations | `calflops` |
+| `get_flops` | Floating-point operations | `calflops` or PyTorch >= 2.1 |
 | `get_gpu_mem_usage` | GPU memory during inference | CUDA |
 | `get_inference_time` | Inference time in ms, with optional `adaptive=True` mode | - |
 | `calibrate_inf_param` | Adaptive timing run that recommends fixed skip/frequency settings | - |
 | `get_throughput` | Throughput in samples/second | - |
 | `get_environment_info` | Software, hardware, and timing metadata | - |
-| `compare_models` | 95% confidence intervals and Welch t-test | - |
+| `compare_models` | 95% confidence intervals, Welch/Mann-Whitney tests, Holm-Bonferroni adjustment, and effect sizes | - |
 | `get_max_batch_size` | Largest OOM-free batch size | - |
 | `sweep_batch_sizes` | Latency and throughput per batch size | - |
 | `build_runtime_variants` | Eager, compile, AMP, FP16, BF16, INT8, ONNX variants | `onnx` + `onnxruntime` for ONNX |
 | `compare_runtimes` | Latency, speedup, overhead, and output drift per runtime | `onnx` + `onnxruntime` for ONNX |
-| `get_output_drift` | Max-abs error and cosine similarity vs. reference | - |
+| `get_output_drift` | Error and similarity vs. reference, rel. L2 error, nonfinite count | - |
 
 Models can be one `nn.Module`, a list, or a dictionary of named models. Inputs
 follow the same rule. A list of models uses the same input for each model.
@@ -314,8 +314,13 @@ JSON exports from `evaluate_models` include this block under `_environment`. Add
 `include_latex_comments=True` to put it in LaTeX comments.
 
 `get_inference_time(..., include_percentiles=True)` also returns `ci95_low` and
-`ci95_high` for the mean latency. `compare_models` tests pairs of models with
-Welch's t-test and the Mann-Whitney U test on raw runs:
+`ci95_high` for the mean latency. With `adaptive=True`, it also returns
+`ci_low_ms`, `ci_high_ms`, `bootstrap_ci_low`, and `bootstrap_ci_high`.
+`compare_models` tests pairs of models with Welch's t-test and the
+Mann-Whitney U test on raw runs. It also reports Holm-Bonferroni adjusted
+p-values (`p_value_adj`, `significant_adj`, `p_value_mann_whitney_adj`,
+`significant_mann_whitney_adj`) and effect sizes (`cohens_d`, `hedges_g`,
+`cliffs_delta`):
 
 ```python
 comparison = tools.compare_models(
@@ -337,7 +342,8 @@ and is labeled `GB, SI`.
 
 ## Batch-size scaling
 
-Find the largest OOM-free batch size with binary search:
+Find the largest OOM-free batch size with exponential probing followed by
+binary search:
 
 ```python
 best = tools.get_max_batch_size(model, x, device="cpu", max_batch_size=256)
@@ -400,11 +406,15 @@ throughput, `speedup`, `compile_overhead_ms` (setup time; `None` for runtimes
 whose setup is not timed), `breakeven_runs` (how many steady-state runs repay
 that overhead, computed with the same location estimator as `speedup`),
 `n_total` and `n_retained` sample counts, and output drift against
-eager: `max_abs_err`, `mean_abs_err`, `cosine_sim`, and `top1_match` when it
-applies. With `compute_significance=True`, `p_value` and `significant` compare
-each runtime against eager with a Welch t-test, and `p_value_mann_whitney` and
-`significant_mann_whitney` use a Mann-Whitney U test. Use `z_scores_t` to set
-the outlier threshold. With `include_environment=True`, the result includes the
+eager: `max_abs_err`, `mean_abs_err`, `cosine_sim`, `rel_l2_err`,
+`nonfinite_count`, and `top1_match` when it applies. With
+`compute_significance=True`, `p_value` and `significant` compare each runtime
+against eager with a Welch t-test, and `p_value_mann_whitney` and
+`significant_mann_whitney` use a Mann-Whitney U test. The result also includes
+`p_value_adj`, `significant_adj`, `p_value_mann_whitney_adj`, and
+`significant_mann_whitney_adj`, which apply a Holm-Bonferroni correction
+across the compared non-baseline runtimes. Use `z_scores_t` to set the outlier
+threshold. With `include_environment=True`, the result includes the
 `environment` dictionary. Set `export_format` to `csv`, `markdown`, `latex`,
 or `json`, and `export_path` to write a table. The `environment` key is never
 rendered as a table column.
