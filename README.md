@@ -12,19 +12,16 @@
 
 *Fair, reproducible, one-call benchmarking for PyTorch models—from legacy research environments to modern hardware.*
 
-## What's new in 1.3.1
+## What's new in 1.3.2
 
-- Benchmark fixes: per-fixed-run wall-clock speedups, device-aware paper-suite
-  profiles, FP16/BF16 prescreening, FP32 MACs/FLOPs measurement, scaling OOM
-  and VRAM fields, and strict significant-win counting.
-- Runtime fixes: ONNX setup timing is charged only to real ONNX Runtime
-  wrappers, and output drift checks stage models one at a time.
-- Added fail-fast device validation to the scaling runner.
-- Includes all 1.3.0 features: adaptive statistical benchmarking, stronger
-  statistics, release-hardening fixes, and the paper benchmark suite.
+- Added `examples/quickstart.py` and a four-step quickstart walkthrough in
+  `docs/quickstart.rst`.
+- README and docstrings now match current tool behavior: native PyTorch
+  FLOPs support, `compare_models` statistics, adaptive timing keys,
+  batch-size probing, and runtime drift and adjusted significance keys.
 
 See [CHANGELOG.md](CHANGELOG.md) and the
-[1.3.1 release notes](https://github.com/Enigma320/pteval/releases/tag/v1.3.1).
+[1.3.2 release notes](https://github.com/Enigma320/pteval/releases/tag/v1.3.2).
 
 ## Introduction
 
@@ -45,8 +42,8 @@ See [CHANGELOG.md](CHANGELOG.md) and the
 - **Reproducibility metadata (`get_environment_info`):** Capture Python, PyTorch, CUDA, cuDNN, GPU, CPU, thread, TF32/cuDNN flags, AMP dtype, and warmup/run counts. JSON exports embed this block, and LaTeX exports can add it as comments.
 - **Derived efficiency metrics:** `effective_gflops` (GFLOP/s), `throughput_per_gb_vram` (samples/s/GB), and tail ratio (`p99 / p50`) are computed from measured values at no extra runtime cost.
 - **Statistical comparison (`compare_models`):** 95% confidence intervals on latency, pairwise Welch t-tests and Mann-Whitney U tests with Holm-Bonferroni adjusted p-values, effect sizes (Cohen's `d`, Hedges' `g`), and relative speedup percent show whether model A is statistically and practically faster than model B.
-- **Runtime comparison (`compare_runtimes`, `build_runtime_variants`):** Compare eager PyTorch against `torch.compile`, TorchScript, AMP, FP16, BF16, INT8, ONNX Runtime, and INT8 ONNX in one table. Reports latency percentiles, speedup, compile overhead, break-even runs, optional significance tests, environment metadata, and output drift (`max_abs_err`, `mean_abs_err`, `cosine_sim`, `top1_match`).
-- **Batch-size scaling (`get_max_batch_size`, `sweep_batch_sizes`):** Binary search for the largest OOM-free batch size, or sweep `[1, 2, 4, 8, ...]` for latency-throughput Pareto curves.
+- **Runtime comparison (`compare_runtimes`, `build_runtime_variants`):** Compare eager PyTorch against `torch.compile`, TorchScript, AMP, FP16, BF16, INT8, ONNX Runtime, and INT8 ONNX in one table. Reports latency percentiles, speedup, compile overhead, break-even runs, optional significance tests, environment metadata, and output drift (`max_abs_err`, `mean_abs_err`, `cosine_sim`, `rel_l2_err`, `nonfinite_count`, `top1_match`).
+- **Batch-size scaling (`get_max_batch_size`, `sweep_batch_sizes`):** Exponential probing followed by binary search for the largest OOM-free batch size, or sweep `[1, 2, 4, 8, ...]` for latency-throughput Pareto curves.
 - **Broad hardware & legacy support:** Runs on CPU, CUDA, Apple MPS, and Intel XPU with **Python >= 3.8** and **PyTorch >= 1.6** (`torch` is the only core dependency).
 - **Scoped config & timers:** Control defaults via `tools_cfg.override(...)` / `tools_cfg.reset()` and time custom blocks with `ExecutionTimer`.
 
@@ -62,7 +59,7 @@ pip install pteval
 Install a specific version:
 
 ```bash
-pip install pteval==1.3.1
+pip install pteval==1.3.2
 ```
 
 PyPI page: https://pypi.org/project/pteval/
@@ -546,7 +543,7 @@ If you use `pteval` in your research or engineering benchmarks, please cite it:
   author  = {Amjadi Kolour, Mahdi},
   title   = {pteval: A PyTorch Model Evaluation Toolkit},
   url     = {https://github.com/Enigma320/pteval},
-  version = {1.3.1},
+  version = {1.3.2},
   year    = {2026}
 }
 ```
