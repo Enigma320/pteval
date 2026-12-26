@@ -4,6 +4,22 @@ All notable changes to pteval are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-26
+
+### Fixed
+
+- `get_inference_time` now honors `ignore_oom=True` on non-CUDA devices
+  (MPS, XPU, CPU). It calls `torch.cuda.empty_cache()` only on CUDA, and
+  `sweep_batch_sizes` now records `status='OutOfMem'` there.
+- `sweep_batch_sizes` releases each resized batch input before the next batch
+  size, so two resized batches do not coexist in memory.
+- `get_output_drift` now runs forward passes under inference mode, matching
+  the timing passes in `compare_runtimes`.
+- `get_output_drift` now raises a clear `ValueError` when a per-model input
+  mapping is missing candidate names, instead of a raw `KeyError`.
+- `benchmarks/run_matrix.py` now writes `raw_results.json` and per-cell
+  `raw_*.json` files atomically, like `checkpoint.json`.
+
 ## [1.3.2] - 2026-12-26
 
 ### Added
@@ -121,6 +137,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - First public release: parameters, FLOPs, MACs, size, GPU memory, latency,
   and evaluation tables.
 
+[1.3.3]: https://github.com/Enigma320/pteval/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/Enigma320/pteval/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/Enigma320/pteval/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Enigma320/pteval/compare/v1.2.0...v1.3.0

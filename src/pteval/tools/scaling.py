@@ -497,7 +497,9 @@ def sweep_batch_sizes(
                     }
                 )
                 if value == "OutOfMem":
+                    del resized
                     break
+            del resized
         result[model_idx] = points
 
     if fancy_print:

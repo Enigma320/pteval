@@ -125,6 +125,78 @@ def test_get_inference_time_mocked_cuda_oom():
             )
 
 
+def test_get_inference_time_handles_non_cuda_oom():
+    class OOMModel(nn.Module):
+        def __init__(self, fail_on_to: bool = False) -> None:
+            super().__init__()
+            self.lin = nn.Linear(4, 2)
+            self.fail_on_to = fail_on_to
+            self.to_calls = 0
+
+        def to(self, *args, **kwargs):
+            self.to_calls += 1
+            if self.fail_on_to and self.to_calls == 1:
+                raise RuntimeError("MPS backend out of memory")
+            return super().to(*args, **kwargs)
+
+        def forward(self, x):
+            if not self.fail_on_to:
+                raise RuntimeError("MPS backend out of memory")
+            return self.lin(x)
+
+    x = torch.randn(2, 4)
+    with pytest.warns(RuntimeWarning, match="OOM"):
+        fixed = tools.get_inference_time(
+            OOMModel(),
+            x,
+            device="cpu",
+            frequency=4,
+            skip_first=1,
+            skip_last=1,
+            ignore_oom=True,
+            fancy_print=False,
+        )
+    assert fixed["model_1"] == "OutOfMem"
+
+    meta = {}
+    with pytest.warns(RuntimeWarning, match="OOM"):
+        adaptive = tools.get_inference_time(
+            OOMModel(),
+            x,
+            device="cpu",
+            adaptive=True,
+            ignore_oom=True,
+            fancy_print=False,
+            adaptive_meta_out=meta,
+        )
+    assert adaptive["model_1"] == "OutOfMem"
+    assert meta["model_1"]["stopped_reason"] == "OutOfMem"
+
+    with pytest.warns(RuntimeWarning, match="OOM"):
+        prepared = tools.get_inference_time(
+            OOMModel(fail_on_to=True),
+            x,
+            device="cpu",
+            ignore_oom=True,
+            fancy_print=False,
+        )
+    assert prepared["model_1"] == "OutOfMem"
+
+    with pytest.warns(RuntimeWarning, match="OOM"):
+        sweep = tools.sweep_batch_sizes(
+            OOMModel(),
+            x,
+            batch_sizes=[1, 2, 4],
+            device="cpu",
+            frequency=4,
+            skip_first=1,
+            skip_last=1,
+            ignore_oom=True,
+            fancy_print=False,
+        )
+    assert [point["status"] for point in sweep["model_1"]] == ["OutOfMem"]
+
+
 def test_evaluate_models_input_free_and_empty_sequential():
     model = nn.Sequential(nn.Linear(4, 2))
     prev_unpack = tools_cfg.auto_unpacking

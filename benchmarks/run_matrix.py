@@ -134,13 +134,6 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
-def _write_json(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(_json_safe(payload), handle, indent=2)
-        handle.write("\n")
-
-
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     """Write JSON through a temporary file and atomic rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1555,9 +1548,9 @@ def _run(args: argparse.Namespace) -> int:
             f"raw_{_safe_device_name(device)}_{precision}"
             f"_bs{batch_size}.json"
         )
-        _write_json(output_dir / cell_name, cell_payload)
+        _atomic_write_json(output_dir / cell_name, cell_payload)
         combined["results"].extend(cell_records)
-        _write_json(combined_path, combined)
+        _atomic_write_json(combined_path, combined)
         _cleanup(device_type)
         if cell_budget_exhausted:
             break
@@ -1567,7 +1560,7 @@ def _run(args: argparse.Namespace) -> int:
     metadata["config"]["budget_reached"] = budget_reached
     metadata["config"]["skipped_cells"] = skipped_cells
     metadata["elapsed_s"] = round(time.monotonic() - started_wall, 3)
-    _write_json(combined_path, combined)
+    _atomic_write_json(combined_path, combined)
     logging.info(
         "Wrote %d records to %s", len(combined["results"]), combined_path
     )

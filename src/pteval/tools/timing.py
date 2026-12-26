@@ -451,14 +451,15 @@ def get_inference_time(
 
     def _handle_oom(model_idx: str, model: nn.Module) -> None:
         warnings.warn(
-            f"CUDA OOM during inference timing for model '{model_idx}'.",
+            f"{'CUDA ' if dev_is_cuda else ''}OOM during inference timing for model '{model_idx}'.",
             RuntimeWarning,
             stacklevel=2,
         )
         ignore_list.append(model_idx)
         cached_inputs.pop(model_idx, None)
         model.to("cpu")
-        torch.cuda.empty_cache()
+        if dev_is_cuda:
+            torch.cuda.empty_cache()
         if adaptive:
             adaptive_states[model_idx]["converged"] = False
             adaptive_states[model_idx]["stopped_reason"] = "OutOfMem"
@@ -495,15 +496,16 @@ def get_inference_time(
                     cached_inputs[model_idx] = push_to_device(inputs[model_idx], device)
                 except RuntimeError as e:
                     err_type = classify_pt_error(e)
-                    if kwargs["ignore_oom"] and dev_is_cuda and err_type == "OutOfMem":
+                    if kwargs["ignore_oom"] and err_type == "OutOfMem":
                         warnings.warn(
-                            f"CUDA OOM while preparing inference timing for model '{model_idx}'.",
+                            f"{'CUDA ' if dev_is_cuda else ''}OOM while preparing inference timing for model '{model_idx}'.",
                             RuntimeWarning,
                             stacklevel=2,
                         )
                         ignore_list.append(model_idx)
                         model.to("cpu")
-                        torch.cuda.empty_cache()
+                        if dev_is_cuda:
+                            torch.cuda.empty_cache()
                         if adaptive:
                             adaptive_states[model_idx]["converged"] = False
                             adaptive_states[model_idx]["stopped_reason"] = "OutOfMem"
@@ -536,7 +538,7 @@ def get_inference_time(
                         )
                     except RuntimeError as e:
                         err_type = classify_pt_error(e)
-                        if kwargs["ignore_oom"] and dev_is_cuda and err_type == "OutOfMem":
+                        if kwargs["ignore_oom"] and err_type == "OutOfMem":
                             _handle_oom(model_idx, model)
                             active.remove(model_idx)
                         else:
@@ -595,7 +597,7 @@ def get_inference_time(
                         out[model_idx].append(inf_time)
                     except RuntimeError as e:
                         err_type = classify_pt_error(e)
-                        if kwargs["ignore_oom"] and dev_is_cuda and err_type == "OutOfMem":
+                        if kwargs["ignore_oom"] and err_type == "OutOfMem":
                             _handle_oom(model_idx, model)
                         else:
                             raise

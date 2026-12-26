@@ -779,3 +779,20 @@ def test_compare_runtimes_missing_onnx_dependency_raises_importerror():
                 skip_last=1,
                 fancy_print=False,
             )
+
+
+def test_get_output_drift_rejects_partial_per_model_inputs():
+    ref = nn.Linear(4, 2)
+    cand_a = copy.deepcopy(ref)
+    cand_b = copy.deepcopy(ref)
+    x = torch.randn(2, 4)
+
+    with pytest.raises(ValueError, match="missing: b"):
+        get_output_drift(ref, {"a": cand_a, "b": cand_b}, {"a": x}, device="cpu")
+
+    drift = get_output_drift(
+        ref, {"a": cand_a, "b": cand_b}, {"a": x, "b": x}, device="cpu"
+    )
+    assert set(drift) == {"a", "b"}
+    assert drift["a"]["max_abs_err"] == pytest.approx(0.0, abs=1e-6)
+    assert drift["b"]["max_abs_err"] == pytest.approx(0.0, abs=1e-6)

@@ -12,6 +12,18 @@
 
 *Fair, reproducible, one-call benchmarking for PyTorch models—from legacy research environments to modern hardware.*
 
+## What's new in 1.3.3
+
+- `get_inference_time` and `sweep_batch_sizes` now honor `ignore_oom=True` on
+  non-CUDA devices (MPS, XPU, CPU).
+- `get_output_drift` now uses inference mode and raises a clear `ValueError`
+  for a per-model input mapping that misses candidate names.
+- `sweep_batch_sizes` frees each resized batch input before the next batch.
+- `benchmarks/run_matrix.py` now writes raw result files atomically.
+
+See [CHANGELOG.md](CHANGELOG.md) and the
+[1.3.3 release notes](https://github.com/Enigma320/pteval/releases/tag/v1.3.3).
+
 ## What's new in 1.3.2
 
 - Added `examples/quickstart.py` and a four-step quickstart walkthrough in
@@ -59,7 +71,7 @@ pip install pteval
 Install a specific version:
 
 ```bash
-pip install pteval==1.3.2
+pip install pteval==1.3.3
 ```
 
 PyPI page: https://pypi.org/project/pteval/
@@ -543,7 +555,7 @@ If you use `pteval` in your research or engineering benchmarks, please cite it:
   author  = {Amjadi Kolour, Mahdi},
   title   = {pteval: A PyTorch Model Evaluation Toolkit},
   url     = {https://github.com/Enigma320/pteval},
-  version = {1.3.2},
+  version = {1.3.3},
   year    = {2026}
 }
 ```

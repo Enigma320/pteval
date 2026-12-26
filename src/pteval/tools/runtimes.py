@@ -44,7 +44,7 @@ from ..utils.device import _make_amp_ctx, _validate_device
 from ..utils.formatting import normalize_export_format
 from .config import auto_update_defaults, tools_cfg
 from .environment import get_environment_info
-from .timing import ExecutionTimer
+from .timing import ExecutionTimer, _inference_mode_ctx
 
 __all__ = [
     "ONNXRuntimeWrapper",
@@ -1189,6 +1189,12 @@ def get_output_drift(
         **cand_map,
     }
     if per_model_inputs:
+        missing = [name for name in cand_map if name not in inputs]
+        if missing:
+            raise ValueError(
+                "Per-model inputs must include every candidate name; "
+                f"missing: {', '.join(str(name) for name in missing)}."
+            )
         first_name = next(iter(cand_map))
         reference_input = inputs.get("eager", inputs[first_name])
         candidate_inputs = {name: inputs[name] for name in cand_map}
@@ -1266,7 +1272,7 @@ def get_output_drift(
             model_obj.eval()
             model_inp = push_to_device(model_input, torch_dev)
             try:
-                with torch.no_grad():
+                with _inference_mode_ctx():
                     return (
                         _extract_primary_tensor(model_obj(model_inp))
                         .detach()
